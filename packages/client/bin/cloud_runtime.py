@@ -14,11 +14,15 @@ Entre turnos, `keep_home` deixa só o `persona.json`, os symlinks de cache e o
 diretório da sessão ativa, em `.config/cursor/chats` e em
 `.cursor/projects/*/agent-transcripts`. `close(final=True)` deixa só o `persona.json`.
 `keep_home` falso apaga o home. Arquivo que ficar fora dessa lista recusa o turno. No
-`open`, a mesma lista vale para a persona órfã: sem lock ativo, o store sai pelo
-mtime, com 24 h de padrão (`BRZA_CLOUD_ORPHAN_TTL`, em segundos). Arquivo de estado da
-CLI é lido pelo conteúdo antes da limpeza: a chave, ou leitura que falha, recusa o
-turno, e o arquivo sai quando a remoção dá. Chat, `auth.json` ou a chave que continuar
-no home também recusa. Depois do turno, diretório fica `0700` e arquivo `0600`.
+`open` e no `close`, a mesma lista vale para a persona órfã, e só com `LOCK_EX` sem
+espera. Se o lock não vier, esse home fica intocado. Sem lock, o store sai pelo mtime.
+O TTL fica entre 60 s e 7 d (`BRZA_CLOUD_ORPHAN_TTL`, em segundos); valor inválido ou
+fora da faixa recusa numa linha. mtime no futuro conta como expirado. Sobra na órfã
+vira uma linha e o turno da outra persona segue. O lock mora fora do home e não é
+apagado. Arquivo de estado da CLI é lido pelo conteúdo antes da limpeza: a chave, ou
+leitura que falha, recusa o turno, e o arquivo sai quando a remoção dá. Chat,
+`auth.json` ou a chave que continuar no home também recusa. Depois do turno, diretório
+fica `0700` e arquivo `0600`.
 """
 
 import argparse
@@ -36,7 +40,7 @@ from pathlib import Path
 
 try:
     import fcntl
-except ImportError:  # sem flock, o TTL decide sozinho
+except ImportError:  # sem flock, a órfã não é limpa
     fcntl = None
 
 from agent_runtime import ABSENT, MissingCapability, SessionRecord, absent_metric, require_capability
@@ -69,7 +73,16 @@ TRANSCRIPT_KEY_WARNING = 'cloud: o transcript continha a chave e foi apagado.'
 OUTSIDE_ALLOWLIST = (
     'cloud: ficou arquivo fora da lista do home da persona. O turno foi recusado.')
 ORPHAN_TTL_S = 24 * 60 * 60
+ORPHAN_TTL_MIN_S = 60
+ORPHAN_TTL_MAX_S = 7 * 24 * 60 * 60
+ORPHAN_TTL_ERROR = (
+    'cloud: BRZA_CLOUD_ORPHAN_TTL precisa ser um inteiro entre 60 segundos e 7 dias.')
+ORPHAN_LEFTOVER_WARNING = (
+    'cloud: a persona órfã ficou com sobra no home. A limpeza seguiu.')
+LOCK_IN_USE = 'cloud: o home da persona já está em uso neste processo.'
+LOCK_UNAVAILABLE = 'cloud: este sistema não trava o home da persona.'
 LOCK_NAME = '.persona.lock'
+LOCK_DIR = 'cloud-runtime-locks'
 _PROCESS_LOCKS = {}
 CACHE_DIRS = (
     '.npm',
@@ -176,6 +189,7 @@ class CloudRuntime:
         `final` deixa só o `persona.json`. A chave num arquivo de estado da CLI recusa
         o turno mesmo depois que o arquivo sai. Um home que não dá para resolver não
         impede a limpeza dos outros; as causas saem numa linha só, separadas por `; `.
+        A órfã expirada sai aqui também. Sobra nela não recusa este home.
         """
         key = self._key()
         labels = list(self._homes)
@@ -186,6 +200,7 @@ class CloudRuntime:
         warned = [False, False]
         keep_caches = bool(self.keep_home and not final)
         try:
+            _drop_orphan_chat_stores(self, None, key, warned)
             homes = []
             for label in labels:
                 try:
@@ -206,7 +221,6 @@ class CloudRuntime:
                     if key:
                         self._scrub_persona(home, key, refuse_protected=False)
                     _drop_persona_credentials(home, keep_session=keep, key=key, warned=warned)
-                    self._release_home_lock(home)
                     _retain_home(home, keep, keep_caches=keep_caches, ignore_lock=False,
                                  key=key, warned=warned)
                     if not self.keep_home:
@@ -225,6 +239,7 @@ class CloudRuntime:
                         if _outside_allowlist(home, None if final else keep,
                                               keep_caches=keep_caches, ignore_lock=False):
                             outside = True
+                    self._release_home_lock(home)
                 except CloudTurnError as exc:
                     problems.append(_redact(str(exc), key))
         finally:
@@ -503,17 +518,29 @@ class CloudRuntime:
         return line
 
     def _acquire_home_lock(self, home):
+        """Segura o flock. Outra instância deste processo não segue sem ele.
+
+        Voltar aqui deixaria esta chamada limpar o home que a outra ainda usa.
+        Esperar no mesmo processo não solta: quem tem o lock só libera no close.
+        """
         if fcntl is None:
-            return
+            raise CloudTurnError(LOCK_UNAVAILABLE) from None
         key = os.path.normpath(home)
-        if key in self._owned_locks or key in _PROCESS_LOCKS:
+        if key in self._owned_locks:
             return
-        fd = os.open(os.path.join(home, LOCK_NAME), os.O_CREAT | os.O_RDWR, 0o600)
+        if key in _PROCESS_LOCKS:
+            raise CloudTurnError(LOCK_IN_USE) from None
+        path = _lock_path(home)
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        except OSError:
+            raise CloudTurnError(LOCK_IN_USE) from None
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
         except OSError:
             os.close(fd)
-            raise
+            raise CloudTurnError(LOCK_IN_USE) from None
         _PROCESS_LOCKS[key] = fd
         self._owned_locks[key] = fd
 
@@ -526,14 +553,7 @@ class CloudRuntime:
             return
         if _PROCESS_LOCKS.get(key) is fd:
             _PROCESS_LOCKS.pop(key, None)
-        if fcntl is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        os.close(fd)
-        if os.path.isdir(home) and not os.path.islink(home):
-            _remove(os.path.join(home, LOCK_NAME))
+        _release_fd(fd)
 
     def _release_all_locks(self):
         for home in list(self._owned_locks):
@@ -908,7 +928,17 @@ def _drop_orphan_chat_stores(runtime, current_home, key, warned):
     root = os.path.join(runtime._parent_home(), *HOME_PARTS)
     if os.path.islink(root) or not os.path.isdir(root):
         return
-    current = os.path.realpath(current_home)
+    owned = set()
+    for path in runtime._homes.values():
+        try:
+            owned.add(os.path.realpath(path))
+        except OSError:
+            continue
+    if current_home:
+        try:
+            owned.add(os.path.realpath(current_home))
+        except OSError:
+            pass
     try:
         names = os.listdir(root)
     except OSError:
@@ -917,12 +947,20 @@ def _drop_orphan_chat_stores(runtime, current_home, key, warned):
         home = os.path.join(root, name)
         if os.path.islink(home) or not os.path.isdir(home):
             continue
-        if os.path.realpath(home) == current:
+        try:
+            if os.path.realpath(home) in owned:
+                continue
+        except OSError:
             continue
-        session_id = _orphan_session(runtime, home)
-        held = _lock_is_held(home)
-        _retain_home(home, session_id, keep_caches=True, ignore_lock=held, key=key, warned=warned)
-        _refuse_home(home, key, session_id, keep_caches=True, ignore_lock=held)
+        fd = _try_orphan_lock(home)
+        if fd is None:
+            continue
+        try:
+            session_id = _orphan_session(runtime, home)
+            _retain_home(home, session_id, keep_caches=True, ignore_lock=False, key=key, warned=warned)
+            _warn_orphan_leftover(home, key, session_id)
+        finally:
+            _release_fd(fd)
 
 
 def _drop_auth_and_cursor_chats(home):
@@ -1024,15 +1062,19 @@ def _credentials_remain(home, key, keep_session=None):
 
 
 def _configured_ttl(env, explicit):
-    if explicit is not None:
-        return explicit
-    raw = env.get('BRZA_CLOUD_ORPHAN_TTL') if env else None
-    if raw is None or str(raw).strip() == '':
-        return ORPHAN_TTL_S
-    try:
-        return int(str(raw).strip())
-    except ValueError:
-        return ORPHAN_TTL_S
+    if explicit is None:
+        raw = env.get('BRZA_CLOUD_ORPHAN_TTL') if env else None
+        if raw is None or str(raw).strip() == '':
+            return ORPHAN_TTL_S
+        try:
+            explicit = int(str(raw).strip())
+        except ValueError:
+            raise CloudTurnError(ORPHAN_TTL_ERROR) from None
+    if isinstance(explicit, bool) or not isinstance(explicit, int):
+        raise CloudTurnError(ORPHAN_TTL_ERROR) from None
+    if explicit < ORPHAN_TTL_MIN_S or explicit > ORPHAN_TTL_MAX_S:
+        raise CloudTurnError(ORPHAN_TTL_ERROR) from None
+    return explicit
 
 
 def _warn_transcript(warned):
@@ -1245,27 +1287,47 @@ def _refuse_home(home, key, session_id, keep_caches, ignore_lock):
         raise CloudTurnError('; '.join(messages)) from None
 
 
-def _lock_is_held(home):
+def _lock_path(home):
+    """O flock fica fora do home. A limpeza do home não alcança este arquivo."""
+    home = os.path.normpath(home)
+    parent = os.path.dirname(os.path.dirname(home))
+    return os.path.join(parent, LOCK_DIR, os.path.basename(home))
+
+
+def _try_orphan_lock(home):
+    """`LOCK_EX|LOCK_NB`. None deixa o home intocado, inclusive o `_retain_home`."""
     if fcntl is None:
-        return False
-    path = os.path.join(home, LOCK_NAME)
-    if os.path.islink(path) or not os.path.isfile(path):
-        return False
+        return None
+    path = _lock_path(home)
     try:
-        fd = os.open(path, os.O_RDWR)
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     except OSError:
-        return True
+        return None
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         os.close(fd)
-        return True
-    try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
+        return None
+    return fd
+
+
+def _release_fd(fd):
+    if fd is None:
+        return
+    if fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
     os.close(fd)
-    return False
+
+
+def _warn_orphan_leftover(home, key, session_id):
+    dirty = _credentials_remain(home, key, keep_session=session_id) or _outside_allowlist(
+        home, session_id, keep_caches=True, ignore_lock=False)
+    if dirty:
+        print(ORPHAN_LEFTOVER_WARNING, file=sys.stderr)
 
 
 def _store_mtime(home, session_id):
@@ -1292,15 +1354,17 @@ def _store_is_fresh(home, session_id, ttl_s):
     mtime = _store_mtime(home, session_id)
     if mtime is None:
         return False
-    return (time.time() - mtime) < ttl_s
+    now = time.time()
+    if mtime > now:
+        return False
+    return (now - mtime) < ttl_s
 
 
 def _orphan_session(runtime, home):
+    """A sessão que fica. Quem chama já tem o `LOCK_EX` deste home."""
     session_id = _persona_session(home)
     if not session_id:
         return None
-    if _lock_is_held(home):
-        return session_id
     if _store_is_fresh(home, session_id, runtime.orphan_ttl_s):
         return session_id
     return None
@@ -1502,9 +1566,13 @@ def main(argv=None):
     close_cmd.add_argument('--final', action='store_true',
                            help='deixa só o persona.json')
     args = parser.parse_args(argv)
-    if args.command == 'close':
-        return _close_from_disk(final=args.final)
-    runtime = CloudRuntime(timeout_s=args.timeout, log_path=args.log, keep_home=True)
+    try:
+        if args.command == 'close':
+            return _close_from_disk(final=args.final)
+        runtime = CloudRuntime(timeout_s=args.timeout, log_path=args.log, keep_home=True)
+    except CloudTurnError as exc:
+        print(f'rc=1 {exc}', file=sys.stderr)
+        return 1
     turn = None
     error = None
     try:
