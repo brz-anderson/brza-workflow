@@ -211,6 +211,7 @@ class CloudRuntime:
                 if not os.path.isdir(home) or os.path.islink(home):
                     continue
                 try:
+                    self._acquire_home_lock(home)
                     keep = None if final or not self.keep_home else self._kept_session(home)
                     if _cli_state_holds_key(home, key):
                         leftover = True
@@ -404,10 +405,9 @@ class CloudRuntime:
         try:
             return self._finish_turn(
                 capability, persona, model, workspace, mode, session, prompt, key, binary, home)
-        except BaseException:
+        finally:
             if not owned_before:
                 self._release_home_lock(home)
-            raise
 
     def _finish_turn(self, capability, persona, model, workspace, mode, session, prompt, key, binary, home):
         warned = [False, False]
