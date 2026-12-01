@@ -367,6 +367,7 @@ class CloudRuntimeTest(unittest.TestCase):
         self.assertEqual(flags[flags.index('--mode') + 1], 'ask')
         self.assertEqual(flags[flags.index('--model') + 1], MODEL)
         self.assertEqual(flags[flags.index('--resume') + 1], 'sess-p7')
+        self.assertEqual(flags[flags.index('--workspace') + 1], str(self.tmp / 'workspace'))
         self.assertEqual(second._homes['revisor'], home)
 
     def test_an_explicit_mode_overrides_the_stored_one(self):
