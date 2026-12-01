@@ -5,6 +5,7 @@ Nada aqui chama o `agent` de verdade nem lê `BRZA_CURSOR_API_KEY` do ambiente.
 
     PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.cli.test_cloud_runtime
 """
+import fcntl
 import hashlib
 import io
 import json
@@ -26,6 +27,7 @@ sys.path.insert(0, str(ROOT / 'packages' / 'client' / 'bin'))
 import cloud_runtime  # noqa: E402
 
 SECRET = 'brza-test-key-not-real'
+NONCE = 'nonce-transcript-planted'
 PROMPT = 'Responda apenas: P7-OK'
 MODEL = 'grok-4.7-low'
 
@@ -189,8 +191,10 @@ class CloudRuntimeTest(unittest.TestCase):
     def runtime_for(self, **extra):
         timeout = extra.pop('timeout_s', 2)
         keep_home = extra.pop('keep_home', False)
+        orphan_ttl_s = extra.pop('orphan_ttl_s', None)
         self.runtime = cloud_runtime.CloudRuntime(
-            env=self.env(**extra), log_path=str(self.log), timeout_s=timeout, keep_home=keep_home)
+            env=self.env(**extra), log_path=str(self.log), timeout_s=timeout,
+            keep_home=keep_home, orphan_ttl_s=orphan_ttl_s)
         return self.runtime
 
     def spec(self, mode='agent', prompt=PROMPT, persona=None):
@@ -1021,8 +1025,8 @@ class CloudRuntimeTest(unittest.TestCase):
         self.assertNotIn(SECRET, state.read_text())
         runtime.close()
         self.runtime = None
-        self.assertTrue(state.is_file())
-        self.assertEqual(state.read_text(), 'kept')
+        self.assertFalse(state.exists())
+        self.assertTrue((home / 'persona.json').is_file())
 
         runtime = self.runtime_for()
         home = runtime._home_for('p7')
@@ -1226,6 +1230,231 @@ class CloudRuntimeTest(unittest.TestCase):
         self.assertEqual(runtime._homes, {})
         self.assertEqual(runtime._sessions, {})
         self.assertTrue((aside / 'persona.json').is_file())
+
+    def plant_transcript(self, home, session_id, text, slug='ws'):
+        base = Path(home) / '.cursor' / 'projects' / slug / 'agent-transcripts' / session_id
+        path = base / f'{session_id}.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        sub = base / 'subagents' / 'child.jsonl'
+        sub.parent.mkdir(parents=True, exist_ok=True)
+        sub.write_text(text)
+        return path, sub
+
+    def age_files(self, root, when):
+        root_norm = os.path.normpath(root)
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = [
+                name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))]
+            for name in filenames:
+                if name == 'persona.json' and os.path.normpath(dirpath) == root_norm:
+                    continue
+                os.utime(os.path.join(dirpath, name), (when, when))
+
+    def tree_contains(self, home, needle):
+        blob = needle.encode()
+        home = Path(home)
+        if not home.exists():
+            return False
+        for dirpath, dirnames, filenames in os.walk(home, followlinks=False):
+            dirnames[:] = [
+                name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))]
+            for name in filenames:
+                path = Path(dirpath) / name
+                if path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    data = path.read_bytes()
+                except OSError:
+                    continue
+                if blob in data:
+                    return True
+        return False
+
+    def assert_only_persona(self, home):
+        home = Path(home)
+        files = []
+        directories = []
+        for dirpath, dirnames, filenames in os.walk(home, followlinks=False):
+            current = Path(dirpath)
+            for name in list(dirnames):
+                path = current / name
+                if path.is_symlink():
+                    files.append(str(path.relative_to(home)))
+                    dirnames.remove(name)
+            if current != home:
+                directories.append(str(current.relative_to(home)))
+            for name in filenames:
+                files.append(str((current / name).relative_to(home)))
+        self.assertEqual(files, ['persona.json'])
+        self.assertEqual(directories, [])
+
+    def test_transcript_nonce_is_absent_after_final_close_and_a_new_open(self):
+        runtime = self.runtime_for(keep_home=True)
+        runtime.open(self.spec())
+        home = Path(runtime._homes['p7'])
+        active, active_sub = self.plant_transcript(home, 'sess-p7', NONCE)
+        other, other_sub = self.plant_transcript(home, 'sess-old', NONCE, slug='old')
+        unknown = home / 'future-cli' / 'data.bin'
+        unknown.parent.mkdir()
+        unknown.write_text(NONCE)
+        cache = home / '.cursor' / 'plugins'
+        self.assertTrue(cache.is_symlink())
+        runtime.close()
+        self.runtime = None
+        self.assertTrue(active.is_file())
+        self.assertTrue(active_sub.is_file())
+        self.assertEqual(active.read_text(), NONCE)
+        self.assertFalse(other.exists())
+        self.assertFalse(other_sub.exists())
+        self.assertFalse(unknown.exists())
+        self.assertTrue(cache.is_symlink())
+        self.assertTrue((home / 'persona.json').is_file())
+
+        runtime = self.runtime_for(keep_home=True)
+        runtime._homes['p7'] = str(home)
+        runtime.close(final=True)
+        self.runtime = None
+        self.assert_only_persona(home)
+        self.assertFalse(self.tree_contains(home, NONCE))
+
+        runtime = self.runtime_for(keep_home=True)
+        runtime.open(self.spec())
+        home = Path(runtime._homes['p7'])
+        planted, planted_sub = self.plant_transcript(home, 'sess-p7', NONCE)
+        runtime.open(self.spec())
+        self.assertFalse(planted.exists())
+        self.assertFalse(planted_sub.exists())
+        self.assertFalse(self.tree_contains(home, NONCE))
+
+    def test_an_unknown_store_outside_the_allowlist_refuses(self):
+        runtime = self.runtime_for(keep_home=True)
+        runtime.open(self.spec())
+        home = Path(runtime._homes['p7'])
+        store = home / 'future-cli' / 'data.bin'
+        store.parent.mkdir()
+        store.write_text('store-futuro')
+        self.lock_mode(store.parent, 0o555)
+        try:
+            with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
+                runtime.close()
+            message = str(caught.exception)
+            self.assertIn('fora da lista', message)
+            self.assertNotIn('\n', message)
+            self.assertNotIn('store-futuro', message)
+            self.assertNotIn(str(store), message)
+            self.assertTrue(store.is_file())
+            self.assertEqual(store.read_text(), 'store-futuro')
+        finally:
+            self.unlock_directories()
+
+    def test_orphan_store_without_a_lock_expires_by_mtime(self):
+        ttl = 1000
+        runtime = self.runtime_for(keep_home=True, orphan_ttl_s=ttl)
+        home = Path(runtime._home_for('p7'))
+        root = home.parent
+        fresh = root / 'fresh'
+        stale = root / 'stale'
+        fresh_store = self.plant_config_chat(fresh, 'sess-fresh', 'nova')
+        fresh_dead = self.plant_config_chat(fresh, 'sess-dead', 'morta')
+        fresh_tx, _fresh_sub = self.plant_transcript(fresh, 'sess-fresh', 'nova-tx')
+        stale_store = self.plant_config_chat(stale, 'sess-stale', 'velha')
+        stale_tx, _stale_sub = self.plant_transcript(stale, 'sess-stale', 'velha-tx')
+        for persona, session in ((fresh, 'sess-fresh'), (stale, 'sess-stale')):
+            (persona / 'persona.json').write_text(json.dumps({
+                'session_id': session, 'persona': persona.name,
+            }), encoding='utf-8')
+        self.age_files(stale, time.time() - (ttl + 5))
+        runtime.open(self.spec())
+        self.assertTrue(fresh_store.is_file())
+        self.assertEqual(fresh_store.read_text(), 'nova')
+        self.assertTrue(fresh_tx.is_file())
+        self.assertFalse(fresh_dead.exists())
+        self.assertFalse(stale_store.exists())
+        self.assertFalse(stale_tx.exists())
+        self.assertTrue((fresh / 'persona.json').is_file())
+        self.assertTrue((stale / 'persona.json').is_file())
+        self.assertFalse(self.tree_contains(stale, 'velha'))
+
+    def test_orphan_store_with_a_lock_survives_a_stale_mtime(self):
+        ttl = 1000
+        runtime = self.runtime_for(keep_home=True, orphan_ttl_s=ttl)
+        home = Path(runtime._home_for('p7'))
+        locked = home.parent / 'locked'
+        store = self.plant_config_chat(locked, 'sess-locked', 'presa')
+        dead = self.plant_config_chat(locked, 'sess-dead', 'morta')
+        transcript, _sub = self.plant_transcript(locked, 'sess-locked', 'presa-tx')
+        (locked / 'persona.json').write_text(json.dumps({
+            'session_id': 'sess-locked', 'persona': 'locked',
+        }), encoding='utf-8')
+        self.age_files(locked, time.time() - (ttl + 5))
+        fd = os.open(locked / cloud_runtime.LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            runtime.open(self.spec())
+            self.assertTrue(store.is_file())
+            self.assertEqual(store.read_text(), 'presa')
+            self.assertTrue(transcript.is_file())
+            self.assertEqual(transcript.read_text(), 'presa-tx')
+            self.assertFalse(dead.exists())
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def test_a_failed_turn_still_leaves_modes_0700_and_0600(self):
+        previous = os.umask(0o022)
+        try:
+            runtime = self.runtime_for(BRZA_FAKE_BEHAVIOR='badjson')
+            with self.assertRaises(cloud_runtime.CloudTurnError):
+                runtime.open(self.spec())
+        finally:
+            os.umask(previous)
+        home = Path(runtime._homes['p7'])
+        state = home / '.config' / 'cursor' / 'session-state'
+        self.assertTrue(state.is_file())
+        self.assertEqual(state.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(state.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_a_transcript_with_the_key_is_deleted_with_one_warning(self):
+        runtime = self.runtime_for(keep_home=True)
+        home = Path(runtime._home_for('p7'))
+        _parent, sub = self.plant_transcript(home, 'sess-old', 'sem-chave')
+        sub.write_text('prefixo-' + SECRET)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            runtime.open(self.spec())
+        self.assertFalse(sub.exists())
+        lines = [line for line in err.getvalue().splitlines() if line.strip()]
+        self.assertEqual(lines, [cloud_runtime.TRANSCRIPT_KEY_WARNING])
+        self.assertNotIn(SECRET, err.getvalue())
+        self.assertEqual(err.getvalue().count(cloud_runtime.TRANSCRIPT_KEY_WARNING), 1)
+
+    def test_close_joins_several_causes_on_one_line(self):
+        runtime = self.runtime_for(keep_home=True)
+        runtime.open(self.spec())
+        runtime.open(self.spec(mode='ask'))
+        revisor = Path(runtime._homes['revisor'])
+        store = revisor / 'future-cli' / 'data.bin'
+        store.parent.mkdir()
+        store.write_text('store-novo')
+        self.lock_mode(store.parent, 0o555)
+        p7 = Path(runtime._homes['p7'])
+        aside = p7.with_name('p7-real')
+        try:
+            p7.rename(aside)
+            p7.symlink_to(aside, target_is_directory=True)
+            with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
+                runtime.close()
+            message = str(caught.exception)
+            self.assertNotIn('\n', message)
+            self.assertIn('; ', message)
+            self.assertIn('symlink', message)
+            self.assertIn('fora da lista', message)
+            self.assertNotIn(SECRET, message)
+            self.assertNotIn(str(store), message)
+            self.assertTrue(store.is_file())
+        finally:
+            self.unlock_directories()
 
 
 if __name__ == '__main__':
