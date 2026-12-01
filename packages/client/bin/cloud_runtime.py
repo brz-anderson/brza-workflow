@@ -860,6 +860,8 @@ def main(argv=None):
                           help='aceito; o send da CLI conserva o home da persona')
     args = parser.parse_args(argv)
     runtime = CloudRuntime(timeout_s=args.timeout, log_path=args.log, keep_home=True)
+    turn = None
+    error = None
     try:
         if args.command == 'open':
             turn = runtime.open({
@@ -871,11 +873,16 @@ def main(argv=None):
                 runtime.override_meta(args.session, model=args.model, mode=args.mode)
             turn = runtime.send(args.session, args.prompt)
     except (CloudTurnError, BrzaError) as exc:
-        code = getattr(exc, 'returncode', 1)
-        print(f'rc={code} {exc}', file=sys.stderr)
-        return code
-    finally:
+        error = exc
+    try:
         runtime.close()
+    except CloudTurnError as exc:
+        if error is None:
+            error = exc
+    if error is not None:
+        code = getattr(error, 'returncode', 1)
+        print(f'rc={code} {error}', file=sys.stderr)
+        return code
     _print_turn(turn)
     return 0
 

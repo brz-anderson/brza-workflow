@@ -928,6 +928,26 @@ class CloudRuntimeTest(unittest.TestCase):
             if planted.is_file():
                 planted.unlink()
 
+    def test_cli_open_refuses_a_readable_session_state_before_the_agent(self):
+        home = Path(self.env()['HOME']) / '.local' / 'share' / 'brza' / 'cloud-runtime' / 'p7'
+        planted = self.plant_cli_state(
+            home, Path('.config') / 'cursor' / 'session-state', SECRET)
+        err = io.StringIO()
+        with patch.dict(os.environ, self.env(), clear=False):
+            os.environ.pop('CURSOR_API_KEY', None)
+            with redirect_stderr(err):
+                code = cloud_runtime.main([
+                    'open', '--persona', 'p7', '--model', MODEL,
+                    '--workspace', str(self.tmp / 'workspace'), '--prompt', PROMPT,
+                ])
+        text = err.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn('sobrou', text)
+        self.assertNotIn('Traceback', text)
+        self.assertNotIn(SECRET, text)
+        self.assertFalse((self.tmp / 'capture.json').exists())
+        self.assertTrue(planted.is_file())
+
     def test_readable_session_state_with_the_key_refuses_before_an_orphan_turn(self):
         runtime = self.runtime_for()
         home = runtime._home_for('p7')
