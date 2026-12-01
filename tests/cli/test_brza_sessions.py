@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -145,6 +145,10 @@ class CommandTest(unittest.TestCase):
 
     def setUp(self):
         self.workspace = fake_workspace(self)
+        # O pod de cloud traz CURSOR_CONVERSATION_ID. Sem isto, o list destes testes cairia no CloudRuntime.
+        conversation = patch.dict(os.environ, {'CURSOR_CONVERSATION_ID': ''})
+        conversation.start()
+        self.addCleanup(conversation.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.config = Path(temp.name)
@@ -764,6 +768,317 @@ class CommandTest(unittest.TestCase):
         self.map.write_text('{quebrada\n' + json.dumps({'event': 'open', 'at': 'a', 'name': 'pln-coord', 'title': 't',
                                                          'chat': 'claude_c', 'checkout': '/x', 'renamed': False}) + '\n')
         self.assertEqual(list(SESSIONS['session_map']()), ['claude_c'])
+
+
+class CloudPortTest(unittest.TestCase):
+    """A porta na cloud: list da run, dry-run, e falha que nomeia runtime e capacidade."""
+
+    setUp = CommandTest.setUp
+    transcript = CommandTest.transcript
+    write_map = CommandTest.write_map
+    read_map = CommandTest.read_map
+    calls = CommandTest.calls
+    run_main = CommandTest.run_main
+    launch = CommandTest.launch
+
+    def empty_user_data(self) -> str:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        return temp.name
+
+    def cloud_env(self, **extra):
+        values = {'CURSOR_CONVERSATION_ID': 'bc-teste', 'CURSOR_API_KEY': '', 'BRZA_CURSOR_API_KEY': ''}
+        values.update(extra)
+        return patch.dict(os.environ, values)
+
+    def test_list_json_without_the_socket_returns_the_cloud_run_and_writes_nothing(self):
+        data = self.empty_user_data()
+        sentinel = Path(data) / 'tabs.json'
+        sentinel.write_text('{"tabs":[]}')
+        seen = []
+        for cid in ('bc-aaa', 'bc-bbb'):
+            with self.cloud_env(ORCA_USER_DATA_PATH=data, CURSOR_CONVERSATION_ID=cid):
+                before = {key: os.environ[key] for key in os.environ if key.startswith('ORCA_')}
+                code, out = self.run_main('list', '--json')
+                during = {key: os.environ[key] for key in os.environ if key.startswith('ORCA_')}
+            self.assertEqual(code, 0, out)
+            sessions = json.loads(out)['sessions']
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(sessions[0]['id'], cid)
+            seen.append(sessions[0]['id'])
+            self.assertEqual(sessions[0]['source'], 'cloud')
+            self.assertEqual(sessions[0]['agent'], 'cursor')
+            self.assertEqual(sessions[0]['status'], 'running')
+            self.assertEqual(sessions[0]['metrics']['cost_usd'], {'value': 'ausente', 'origin': 'ausente'})
+            self.assertEqual(sessions[0]['metrics']['tokens'], {'value': 'ausente', 'origin': 'ausente'})
+            self.assertNotEqual(sessions[0]['metrics']['cost_usd']['value'], 0)
+            self.assertNotEqual(sessions[0]['metrics']['tokens']['value'], 0)
+            self.assertEqual({key: value for key, value in during.items() if key != 'ORCA_USER_DATA_PATH'},
+                             {key: value for key, value in before.items() if key != 'ORCA_USER_DATA_PATH'})
+            self.assertNotIn('ORCA_AGENT_SESSION_ID', during)
+        self.assertEqual(sentinel.read_text(), '{"tabs":[]}')
+        self.assertFalse(self.map.exists())
+        self.assertEqual(self.launches, [])
+        self.assertEqual(self.app.calls, [])
+        self.assertNotEqual(seen[0], seen[1])
+
+    def test_a_present_socket_keeps_the_studio_tab_json_free_of_cloud_records(self):
+        data = self.empty_user_data()
+        (Path(data) / 'orca-runtime.json').write_text('{}')
+        with self.cloud_env(ORCA_USER_DATA_PATH=data):
+            code, out = self.run_main('list', '--json')
+        self.assertEqual(code, 0, out)
+        sessions = json.loads(out)['sessions']
+        self.assertEqual([item['name'] for item in sessions], ['pln-002-p7', 'pln-003', None])
+        self.assertTrue(all(item.get('source') != 'cloud' for item in sessions))
+        self.assertNotIn('bc-teste', out)
+
+    def test_runtime_cloud_lists_only_the_cloud_run_even_when_the_socket_exists(self):
+        data = self.empty_user_data()
+        (Path(data) / 'orca-runtime.json').write_text('{}')
+        with self.cloud_env(ORCA_USER_DATA_PATH=data):
+            code, out = self.run_main('list', '--json', '--runtime', 'cloud')
+        self.assertEqual(code, 0, out)
+        sessions = json.loads(out)['sessions']
+        self.assertEqual([item['id'] for item in sessions], ['bc-teste'])
+        self.assertEqual(sessions[0]['source'], 'cloud')
+        self.assertEqual(self.app.calls, [])
+
+    def block_process_start(self):
+        """O dry-run não pode chegar em subprocess, os.system nem os.exec*."""
+        def forbidden(*args, **kwargs):
+            self.fail(f'diag-cloud executou: {args!r}')
+
+        names = (
+            'subprocess.run', 'subprocess.call', 'subprocess.check_call', 'subprocess.check_output',
+            'subprocess.Popen', 'subprocess.getoutput', 'subprocess.getstatusoutput',
+            'os.system', 'os.execl', 'os.execle', 'os.execlp', 'os.execlpe',
+            'os.execv', 'os.execve', 'os.execvp', 'os.execvpe',
+        )
+        stack = ExitStack()
+        for name in names:
+            stack.enter_context(patch(name, forbidden))
+        return stack
+
+    def test_help_in_the_cloud_without_a_socket_exits_zero_with_the_same_usage(self):
+        data = self.empty_user_data()
+        captured = {}
+
+        def grab(flag):
+            out = io.StringIO()
+            with patch.object(sys, 'argv', ['brza-sessions', flag]), redirect_stdout(out):
+                with self.assertRaises(SystemExit) as caught:
+                    SESSIONS['main']()
+            self.assertIn(caught.exception.code, (0, None))
+            return out.getvalue()
+
+        with patch.dict(os.environ, {'CURSOR_CONVERSATION_ID': '', 'ORCA_USER_DATA_PATH': data}):
+            captured['studio'] = grab('--help')
+        for flag in ('--help', '-h'):
+            with self.cloud_env(ORCA_USER_DATA_PATH=data):
+                captured[flag] = grab(flag)
+        self.assertIn('usage: brza sessions', captured['--help'])
+        self.assertNotIn('capacidade open', captured['--help'])
+        self.assertEqual(captured['--help'], captured['studio'])
+        self.assertEqual(captured['-h'], captured['studio'])
+
+    def test_diag_cloud_dry_run_prints_abriria_and_does_not_start_a_worker(self):
+        with self.block_process_start(), self.cloud_env():
+            code, out = self.run_main('diag-cloud', '--agent', 'cursor', '--dry-run', '--model', 'grok-4.7',
+                                      '--workspace', '/tmp/reuniao')
+        self.assertEqual(code, 0, out)
+        self.assertIn('abriria', out)
+        self.assertIn('--trust', out)
+        self.assertIn('--model grok-4.7', out)
+        self.assertIn('--workspace /tmp/reuniao', out)
+        self.assertNotIn('--resume', out)
+        self.assertNotIn('--force', out)
+        self.assertEqual(self.launches, [])
+        self.assertEqual(self.app.calls, [])
+        self.assertFalse(self.map.exists())
+
+    def test_diag_cloud_dry_run_prints_ask_mode(self):
+        with self.block_process_start(), self.cloud_env():
+            code, out = self.run_main(
+                'diag-cloud', '--agent', 'cursor', '--dry-run', '--mode', 'ask', '--model', 'grok-4.7')
+        self.assertEqual(code, 0, out)
+        self.assertIn('--mode ask', out)
+        self.assertIn('abriria', out)
+        self.assertEqual(self.launches, [])
+
+    def test_diag_cloud_without_dry_run_names_the_cloud_runtime_and_open(self):
+        def forbidden(*args, **kwargs):
+            self.fail(f'diag-cloud executou: {args}')
+
+        with patch('subprocess.run', forbidden), self.cloud_env():
+            code, out = self.run_main('diag-cloud', '--agent', 'cursor')
+        self.assertNotEqual(code, 0)
+        self.assertIn('cloud', out)
+        self.assertIn('open', out)
+        self.assertNotIn('abriria', out)
+        self.assertEqual(self.launches, [])
+
+    def cloud_agent(self):
+        """Chave falsa e um `agent` falso. O `cloud_env` zera as chaves, e sem isto o caso some."""
+        import cloud_runtime
+        root = Path(self.empty_user_data())
+        home = root / 'home'
+        home.mkdir()
+        bindir = root / 'bin'
+        bindir.mkdir()
+        capture = root / 'capture.json'
+        capture.write_text('[]')
+        agent = bindir / 'agent'
+        agent.write_text(
+            '#!/usr/bin/env python3\n'
+            'import json, os, sys\n'
+            'from pathlib import Path\n'
+            'key = os.environ["CURSOR_API_KEY"]\n'
+            'if key in sys.argv:\n'
+            '    raise SystemExit("a chave foi para o argv")\n'
+            'path = Path(os.environ["BRZA_CAPTURE"])\n'
+            'seen = json.loads(path.read_text())\n'
+            'seen.append(sys.argv)\n'
+            'path.write_text(json.dumps(seen))\n'
+            'print(json.dumps({"session_id": "sess-1", "result": "ok"}))\n'
+        )
+        agent.chmod(0o755)
+        env = {
+            'HOME': str(home),
+            'PATH': f'{bindir}{os.pathsep}/usr/bin',
+            'BRZA_CURSOR_API_KEY': 'brza-test-key-not-real',
+            'CURSOR_API_KEY': '',
+            'BRZA_CAPTURE': str(capture),
+            'ORCA_USER_DATA_PATH': str(root),
+        }
+        return cloud_runtime, root, capture, env
+
+    def test_diag_cloud_with_a_key_and_an_agent_does_not_call_open(self):
+        _runtime, _root, capture, env = self.cloud_agent()
+        with self.cloud_env(**env):
+            before = capture.read_text()
+            code, out = self.run_main('diag-cloud', '--agent', 'cursor')
+        self.assertNotEqual(code, 0, out)
+        self.assertIn('cloud', out)
+        self.assertIn('não chama open', out)
+        self.assertEqual(capture.read_text(), before)
+
+    def test_cloud_send_calls_cloud_runtime_send(self):
+        cloud_runtime, root, capture, env = self.cloud_agent()
+        with self.cloud_env(**env):
+            runtime = cloud_runtime.CloudRuntime(keep_home=True)
+            turn = runtime.open({
+                'persona': 'p7', 'model': 'grok-4.7-low', 'workspace': str(root),
+                'mode': 'ask', 'prompt': 'abre',
+            })
+            runtime.close()
+            self.assertEqual(turn.session_id, 'sess-1')
+            code, out = self.run_main('--runtime', 'cloud', 'send', 'sess-1', 'continua')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)['session_id'], 'sess-1')
+        resumed = json.loads(capture.read_text())[-1]
+        self.assertIn('--resume', resumed)
+        self.assertIn('sess-1', resumed)
+        self.assertNotIn('brza-test-key-not-real', resumed)
+        self.assertNotIn('brza-test-key-not-real', out)
+
+    def test_two_cloud_sends_keep_the_persona_and_drop_chats_and_credentials(self):
+        sentinel = 'brza-test-key-not-real'
+        cloud_runtime, root, capture, env = self.cloud_agent()
+        agent = Path(env['PATH'].split(os.pathsep)[0]) / 'agent'
+        agent.write_text(
+            '#!/usr/bin/env python3\n'
+            'import json, os, sys\n'
+            'from pathlib import Path\n'
+            'key = os.environ["CURSOR_API_KEY"]\n'
+            'if key in sys.argv or "BRZA_CURSOR_API_KEY" in os.environ:\n'
+            '    raise SystemExit("vazou")\n'
+            'home = Path(os.environ["HOME"])\n'
+            'chats = home / ".cursor" / "chats"\n'
+            'chats.mkdir(parents=True, exist_ok=True)\n'
+            '(chats / "store.db").write_text("conversa")\n'
+            'auth = home / ".config" / "cursor" / "auth.json"\n'
+            'auth.parent.mkdir(parents=True, exist_ok=True)\n'
+            'auth.write_text("credencial-local")\n'
+            '(home / ".cursor" / "auth.json").write_text("credencial-local")\n'
+            'path = Path(os.environ["BRZA_CAPTURE"])\n'
+            'seen = json.loads(path.read_text())\n'
+            'seen.append(sys.argv)\n'
+            'path.write_text(json.dumps(seen))\n'
+            'if os.environ.get("BRZA_FAKE_FAIL") == "1":\n'
+            '    print(json.dumps({"is_error": True, "result": "falhou", "session_id": "sess-1"}))\n'
+            '    raise SystemExit(1)\n'
+            'print(json.dumps({"session_id": "sess-1", "result": "ok"}))\n'
+        )
+        agent.chmod(0o755)
+        persona = Path(env['HOME']) / '.local' / 'share' / 'brza' / 'cloud-runtime' / 'p7'
+        with self.cloud_env(**env):
+            opened = cloud_runtime.CloudRuntime(keep_home=True).open({
+                'persona': 'p7', 'model': 'grok-4.7-low', 'workspace': str(root),
+                'mode': 'ask', 'prompt': 'abre',
+            })
+            first, out = self.run_main('--runtime', 'cloud', 'send', opened.session_id, 'um')
+            second, out2 = self.run_main('--runtime', 'cloud', 'send', opened.session_id, 'dois')
+            with patch.dict(os.environ, {'BRZA_FAKE_FAIL': '1'}):
+                failed, out3 = self.run_main('--runtime', 'cloud', 'send', opened.session_id, 'falha')
+        self.assertEqual(first, 0, out)
+        self.assertEqual(second, 0, out2)
+        self.assertEqual(json.loads(out2)['session_id'], opened.session_id)
+        self.assertNotEqual(failed, 0)
+        for text in (out, out2, out3):
+            self.assertNotIn(sentinel, text)
+        self.assertTrue((persona / 'persona.json').is_file())
+        self.assertFalse((persona / '.cursor' / 'chats').exists())
+        self.assertFalse((persona / '.cursor' / 'auth.json').exists())
+        self.assertFalse((persona / '.config' / 'cursor' / 'auth.json').exists())
+        resumed = json.loads(capture.read_text())[-1]
+        self.assertIn('--resume', resumed)
+        self.assertIn(opened.session_id, resumed)
+
+    def test_diag_cloud_refuses_an_agent_other_than_cursor(self):
+        code, out = self.run_main('diag-cloud', '--agent', 'grok', '--dry-run')
+        self.assertNotEqual(code, 0)
+        self.assertNotIn('abriria', out)
+        self.assertEqual(self.launches, [])
+
+    def test_undeclared_cloud_capabilities_name_the_runtime_and_the_capability(self):
+        data = self.empty_user_data()
+        cases = (('usage',), ('send', 'nome', 'oi'), ('open', 'nome'), ('persona',))
+        with self.cloud_env(ORCA_USER_DATA_PATH=data):
+            for argv in cases:
+                with self.subTest(argv=argv):
+                    code, out = self.run_main('--runtime', 'cloud', *argv)
+                    capability = 'open' if argv[0] not in ('usage', 'send') else argv[0]
+                    self.assertNotEqual(code, 0, out)
+                    self.assertIn('cloud', out)
+                    self.assertIn(capability, out)
+                    self.assertEqual(self.launches, [])
+
+    def test_cloud_read_exits_zero_and_marks_the_transcript_ausente(self):
+        data = self.empty_user_data()
+        with self.cloud_env(ORCA_USER_DATA_PATH=data):
+            code, out = self.run_main('--runtime', 'cloud', 'read', 'nome', '--last', '--json')
+        self.assertEqual(code, 0, out)
+        payload = json.loads(out)
+        self.assertEqual(payload['transcript'], 'ausente')
+        self.assertEqual(payload['id'], 'nome')
+        self.assertEqual(payload['source'], 'cloud')
+        self.assertNotEqual(payload['transcript'], 0)
+        self.assertEqual(self.app.calls, [])
+        self.assertEqual(self.launches, [])
+        self.assertFalse(self.map.exists())
+
+    def test_runtime_studio_still_refuses_cursor_before_any_side_effect(self):
+        data = self.empty_user_data()
+        with self.cloud_env(ORCA_USER_DATA_PATH=data):
+            code, out = self.run_main('correcao', '--agent', 'cursor', '--runtime', 'studio')
+        self.assertEqual(code, 1)
+        self.assertIn(
+            'CHECK:    correcao: --agent cursor não é claude, codex, grok nem antigravity (agy); nada foi aberto',
+            out)
+        self.assertEqual(self.launches, [])
+        self.assertEqual(self.app.calls, [])
+        self.assertEqual(self.read_map(), [])
 
 
 if __name__ == '__main__':
