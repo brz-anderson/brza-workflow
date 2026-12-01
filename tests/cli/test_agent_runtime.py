@@ -126,6 +126,19 @@ class ContractTest(unittest.TestCase):
             self.assertEqual(brza_runtime.user_data(),
                              Path.home() / 'Library' / 'Application Support' / 'brza-studio')
 
+    def test_the_port_sources_do_not_name_an_adr(self):
+        paths = (
+            ROOT / 'packages' / 'client' / 'bin' / 'agent_runtime.py',
+            ROOT / 'packages' / 'client' / 'bin' / 'cloud_runtime.py',
+            ROOT / 'packages' / 'client' / 'bin' / 'brza-sessions',
+            ROOT / 'core' / 'scripts' / 'summarize_measurements.py',
+            ROOT / 'tests' / 'cli' / 'test_brza_sessions.py',
+        )
+        for path in paths:
+            text = path.read_text()
+            self.assertNotIn('ADR', text, path.name)
+            self.assertNotIn('docs/', text, path.name)
+
 
 if __name__ == '__main__':
     unittest.main()
