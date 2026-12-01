@@ -504,14 +504,17 @@ class CloudRuntimeTest(unittest.TestCase):
         if capture.exists():
             capture.unlink()
 
-    def assert_leftover_refuses(self, action, planted, spawned):
+    def assert_leftover_refuses(self, action, planted, spawned, remains=True):
         with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
             action()
         message = str(caught.exception)
-        self.assertIn('sobrou', message)
+        self.assertIn('havia', message)
         self.assertNotIn(SECRET, message)
         self.assertNotIn(str(planted), message)
-        self.assertTrue(planted.exists())
+        if remains:
+            self.assertTrue(planted.exists())
+        else:
+            self.assertFalse(planted.exists())
         if spawned is not None:
             self.assertFalse(spawned.exists())
 
@@ -635,7 +638,7 @@ class CloudRuntimeTest(unittest.TestCase):
             with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
                 runtime.close()
             message = str(caught.exception)
-            self.assertIn('sobrou', message)
+            self.assertIn('havia', message)
             self.assertNotIn(SECRET, message)
             self.assertNotIn(str(planted), message)
             self.assertNotIn(str(first), message)
@@ -921,7 +924,7 @@ class CloudRuntimeTest(unittest.TestCase):
         planted = self.plant_cli_state(
             home, Path('.config') / 'cursor' / 'session-state', 'prefixo-' + SECRET)
         try:
-            self.assert_leftover_refuses(runtime.close, planted, None)
+            self.assert_leftover_refuses(runtime.close, planted, None, remains=False)
             self.assertEqual(runtime._homes, {})
             self.assertEqual(runtime._sessions, {})
         finally:
@@ -941,12 +944,12 @@ class CloudRuntimeTest(unittest.TestCase):
                     '--workspace', str(self.tmp / 'workspace'), '--prompt', PROMPT,
                 ])
         text = err.getvalue()
-        self.assertEqual(code, 1)
-        self.assertIn('sobrou', text)
+        self.assertNotEqual(code, 0)
+        self.assertIn('havia', text)
         self.assertNotIn('Traceback', text)
         self.assertNotIn(SECRET, text)
         self.assertFalse((self.tmp / 'capture.json').exists())
-        self.assertTrue(planted.is_file())
+        self.assertFalse(planted.exists())
 
     def test_an_unexpected_failure_still_drops_auth_json(self):
         class Halt(BaseException):
@@ -983,7 +986,8 @@ class CloudRuntimeTest(unittest.TestCase):
         planted = self.plant_cli_state(
             home, Path('.config') / 'cursor' / 'session-state', SECRET)
         try:
-            self.assert_leftover_refuses(lambda: runtime.open(self.spec()), planted, capture)
+            self.assert_leftover_refuses(
+                lambda: runtime.open(self.spec()), planted, capture, remains=False)
         finally:
             if planted.is_file():
                 planted.unlink()
@@ -1000,7 +1004,8 @@ class CloudRuntimeTest(unittest.TestCase):
             with self.subTest(path=str(relative)):
                 planted = self.plant_cli_state(home, relative, 'token-' + SECRET)
                 try:
-                    self.assert_leftover_refuses(lambda: runtime.open(self.spec()), planted, capture)
+                    self.assert_leftover_refuses(
+                        lambda: runtime.open(self.spec()), planted, capture, remains=False)
                 finally:
                     if planted.is_file():
                         planted.unlink()
@@ -1058,6 +1063,169 @@ class CloudRuntimeTest(unittest.TestCase):
                         self.assertNotIn(SECRET, state.read_text())
                 else:
                     self.assertFalse(home.exists())
+
+    def plant_config_chat(self, home, session_id, text, bucket='bucket'):
+        path = Path(home) / '.config' / 'cursor' / 'chats' / bucket / session_id / 'store.db'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def test_open_keeps_only_the_active_chat_store(self):
+        runtime = self.runtime_for(keep_home=True)
+        home = Path(runtime._home_for('p7'))
+        old = self.plant_config_chat(home, 'sess-old', 'antiga')
+        current = self.plant_config_chat(home, 'sess-p7', 'atual')
+        root = home.parent
+        orphan_store = self.plant_config_chat(root / 'orphan', 'sess-x', 'orfa')
+        live = root / 'live'
+        live_keep = self.plant_config_chat(live, 'sess-live', 'viva')
+        live_dead = self.plant_config_chat(live, 'sess-dead', 'morta')
+        (live / 'persona.json').write_text(json.dumps({
+            'session_id': 'sess-live', 'persona': 'live',
+        }), encoding='utf-8')
+        runtime.open(self.spec())
+        self.assertFalse(old.exists())
+        self.assertFalse(current.exists())
+        self.assertFalse(orphan_store.exists())
+        self.assertFalse((root / 'orphan' / '.config' / 'cursor' / 'chats').exists())
+        self.assertTrue(live_keep.is_file())
+        self.assertEqual(live_keep.read_text(), 'viva')
+        self.assertFalse(live_dead.exists())
+        extra = self.plant_config_chat(home, 'sess-other', 'outra')
+        kept = self.plant_config_chat(home, 'sess-p7', 'mantida')
+        runtime.send('sess-p7', 'de novo')
+        self.assertTrue(kept.is_file())
+        self.assertEqual(kept.read_text(), 'mantida')
+        self.assertFalse(extra.exists())
+
+    def test_final_close_deletes_config_chats(self):
+        runtime = self.runtime_for(keep_home=True)
+        runtime.open(self.spec())
+        home = Path(runtime._homes['p7'])
+        kept = self.plant_config_chat(home, 'sess-p7', 'mantida')
+        extra = self.plant_config_chat(home, 'sess-other', 'outra')
+        runtime.close()
+        self.assertTrue(kept.is_file())
+        self.assertFalse(extra.exists())
+        self.assertTrue((home / 'persona.json').is_file())
+
+        runtime = self.runtime_for(keep_home=True)
+        runtime.open(self.spec())
+        home = Path(runtime._homes['p7'])
+        store = self.plant_config_chat(home, 'sess-p7', 'fim')
+        runtime.close(final=True)
+        self.assertFalse(store.exists())
+        self.assertFalse((home / '.config' / 'cursor' / 'chats').exists())
+        self.assertTrue((home / 'persona.json').is_file())
+
+        runtime = self.runtime_for(keep_home=False)
+        runtime.open(self.spec())
+        home = Path(runtime._homes['p7'])
+        self.plant_config_chat(home, 'sess-p7', 'fora')
+        runtime.close()
+        self.assertFalse(home.exists())
+
+    def test_turn_leaves_directories_0700_and_files_0600(self):
+        outside = self.tmp / 'outside-file'
+        outside.write_text('alvo')
+        os.chmod(outside, 0o644)
+        runtime = self.runtime_for(keep_home=True)
+        home = Path(runtime._home_for('p7'))
+        link = home / 'link-fora'
+        link.symlink_to(outside)
+        runtime.open(self.spec())
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o644)
+        for dirpath, dirnames, filenames in os.walk(home, followlinks=False):
+            dirnames[:] = [
+                name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))]
+            self.assertEqual(os.stat(dirpath).st_mode & 0o777, 0o700, dirpath)
+            for name in filenames:
+                path = os.path.join(dirpath, name)
+                if os.path.islink(path):
+                    continue
+                self.assertEqual(os.stat(path).st_mode & 0o777, 0o600, path)
+
+    def test_config_chats_that_cannot_be_removed_refuse(self):
+        runtime = self.runtime_for()
+        home = Path(runtime._home_for('p7'))
+        capture = self.tmp / 'capture.json'
+        store = self.plant_config_chat(home, 'sess-other', 'conversa')
+        self.lock_mode(store.parent, 0o555)
+        try:
+            self.assert_leftover_refuses(lambda: runtime.open(self.spec()), store, capture)
+        finally:
+            self.unlock_directories()
+
+        runtime = self.runtime_for(keep_home=True)
+        runtime.open(self.spec())
+        home = Path(runtime._homes['p7'])
+        store = self.plant_config_chat(home, 'sess-other', 'conversa')
+        self.lock_mode(store.parent, 0o555)
+        try:
+            self.assert_leftover_refuses(runtime.close, store, None)
+        finally:
+            self.unlock_directories()
+
+    def test_chat_store_with_the_key_is_deleted_with_one_warning(self):
+        runtime = self.runtime_for(keep_home=True)
+        home = Path(runtime._home_for('p7'))
+        store = self.plant_config_chat(home, 'sess-old', 'prefixo-' + SECRET)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            runtime.open(self.spec())
+        self.assertFalse(store.exists())
+        lines = [line for line in err.getvalue().splitlines() if line.strip()]
+        self.assertEqual(lines, [cloud_runtime.CHAT_KEY_WARNING])
+        self.assertNotIn(SECRET, err.getvalue())
+        self.assertEqual(err.getvalue().count(cloud_runtime.CHAT_KEY_WARNING), 1)
+
+    def test_close_without_keep_home_refuses_when_session_state_holds_the_key(self):
+        runtime = self.runtime_for(keep_home=False)
+        runtime.open(self.spec())
+        home = Path(runtime._homes['p7'])
+        planted = self.plant_cli_state(
+            home, Path('.config') / 'cursor' / 'session-state', SECRET)
+        with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
+            runtime.close()
+        message = str(caught.exception)
+        self.assertIn('havia', message)
+        self.assertNotIn(SECRET, message)
+        self.assertFalse(planted.exists())
+        self.assertFalse(home.exists())
+        self.assertEqual(runtime._homes, {})
+
+    def test_close_clears_homes_when_the_loop_fails(self):
+        runtime = self.runtime_for(keep_home=False)
+        runtime.open(self.spec())
+        self.assertTrue(runtime._homes)
+        self.assertTrue(runtime._sessions)
+        with patch('cloud_runtime.shutil.rmtree', side_effect=RuntimeError('loop')):
+            with self.assertRaises(RuntimeError):
+                runtime.close()
+        self.assertEqual(runtime._homes, {})
+        self.assertEqual(runtime._sessions, {})
+
+    def test_close_cleans_other_personas_when_one_home_is_a_symlink(self):
+        runtime = self.runtime_for(keep_home=True)
+        runtime.open(self.spec())
+        runtime.open(self.spec(mode='ask'))
+        revisor = Path(runtime._homes['revisor'])
+        auth = revisor / '.config' / 'cursor' / 'auth.json'
+        auth.parent.mkdir(parents=True, exist_ok=True)
+        auth.write_text(SECRET)
+        p7 = Path(runtime._homes['p7'])
+        aside = p7.with_name('p7-real')
+        p7.rename(aside)
+        p7.symlink_to(aside, target_is_directory=True)
+        with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
+            runtime.close()
+        message = str(caught.exception)
+        self.assertIn('symlink', message)
+        self.assertNotIn(SECRET, message)
+        self.assertFalse(auth.exists())
+        self.assertEqual(runtime._homes, {})
+        self.assertEqual(runtime._sessions, {})
+        self.assertTrue((aside / 'persona.json').is_file())
 
 
 if __name__ == '__main__':
