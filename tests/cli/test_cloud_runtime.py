@@ -56,7 +56,8 @@ capture.write_text(json.dumps({
     "auth_present_at_start": existed,
 }, ensure_ascii=False))
 auth.write_text(json.dumps({"apiKey": key}))
-(cursor / "session-state").write_text("kept")
+state = os.environ.get("BRZA_FAKE_STATE", "")
+(cursor / "session-state").write_text(key if state == "key" else "kept")
 plugins = home / ".cursor" / "plugins"
 plugins.mkdir(parents=True, exist_ok=True)
 (plugins / "marker").write_text("cache")
@@ -906,6 +907,109 @@ class CloudRuntimeTest(unittest.TestCase):
             self.assertFalse(auth.exists(), name)
             self.assertFalse(cursor_auth.exists(), name)
             self.assertTrue((homes[name] / 'persona.json').is_file(), name)
+
+    def plant_cli_state(self, home, relative, text):
+        path = Path(home) / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def test_readable_session_state_with_the_key_refuses_on_close(self):
+        runtime = self.runtime_for(keep_home=True)
+        runtime.open(self.spec())
+        home = runtime._homes['p7']
+        planted = self.plant_cli_state(
+            home, Path('.config') / 'cursor' / 'session-state', 'prefixo-' + SECRET)
+        try:
+            self.assert_leftover_refuses(runtime.close, planted, None)
+            self.assertEqual(runtime._homes, {})
+            self.assertEqual(runtime._sessions, {})
+        finally:
+            if planted.is_file():
+                planted.unlink()
+
+    def test_readable_session_state_with_the_key_refuses_before_an_orphan_turn(self):
+        runtime = self.runtime_for()
+        home = runtime._home_for('p7')
+        capture = self.tmp / 'capture.json'
+        planted = self.plant_cli_state(
+            home, Path('.config') / 'cursor' / 'session-state', SECRET)
+        try:
+            self.assert_leftover_refuses(lambda: runtime.open(self.spec()), planted, capture)
+        finally:
+            if planted.is_file():
+                planted.unlink()
+
+    def test_other_cli_state_with_the_key_refuses_before_an_orphan_turn(self):
+        runtime = self.runtime_for()
+        home = runtime._home_for('p7')
+        capture = self.tmp / 'capture.json'
+        relatives = (
+            Path('.cursor') / 'cli-config.json',
+            Path('.config') / 'cursor' / 'prompt_history.json',
+        )
+        for relative in relatives:
+            with self.subTest(path=str(relative)):
+                planted = self.plant_cli_state(home, relative, 'token-' + SECRET)
+                try:
+                    self.assert_leftover_refuses(lambda: runtime.open(self.spec()), planted, capture)
+                finally:
+                    if planted.is_file():
+                        planted.unlink()
+                    if capture.exists():
+                        capture.unlink()
+
+    def test_readable_session_state_without_the_key_does_not_refuse(self):
+        runtime = self.runtime_for(keep_home=True)
+        runtime.open(self.spec())
+        home = Path(runtime._homes['p7'])
+        state = home / '.config' / 'cursor' / 'session-state'
+        self.assertEqual(state.read_text(), 'kept')
+        self.assertNotIn(SECRET, state.read_text())
+        runtime.close()
+        self.runtime = None
+        self.assertTrue(state.is_file())
+        self.assertEqual(state.read_text(), 'kept')
+
+        runtime = self.runtime_for()
+        home = runtime._home_for('p7')
+        planted = self.plant_cli_state(
+            home, Path('.config') / 'cursor' / 'session-state', 'sem-credencial')
+        runtime.open(self.spec())
+        self.assertTrue((self.tmp / 'capture.json').exists())
+        self.assertNotIn(SECRET, planted.read_text())
+
+    def test_a_readable_note_with_the_key_does_not_refuse_the_orphan_turn(self):
+        runtime = self.runtime_for()
+        home = Path(runtime._home_for('p7'))
+        note = home / 'note.txt'
+        note.write_text(SECRET)
+        runtime.open(self.spec())
+        self.assertTrue((self.tmp / 'capture.json').exists())
+        self.assertFalse(note.exists())
+
+    def test_cli_written_session_state_with_the_key_is_scrubbed_and_the_turn_stands(self):
+        for keep in (True, False):
+            with self.subTest(keep_home=keep):
+                capture = self.tmp / 'capture.json'
+                if capture.exists():
+                    capture.unlink()
+                runtime = self.runtime_for(keep_home=keep, BRZA_FAKE_STATE='key')
+                turn = runtime.open(self.spec())
+                self.assertEqual(turn.session_id, 'sess-p7')
+                self.assertTrue(capture.is_file())
+                home = Path(next(iter(runtime._homes.values())))
+                state = home / '.config' / 'cursor' / 'session-state'
+                if state.is_file():
+                    self.assertNotIn(SECRET, state.read_text())
+                runtime.close()
+                self.runtime = None
+                if keep:
+                    self.assertTrue(home.is_dir())
+                    if state.is_file():
+                        self.assertNotIn(SECRET, state.read_text())
+                else:
+                    self.assertFalse(home.exists())
 
 
 if __name__ == '__main__':

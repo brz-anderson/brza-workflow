@@ -11,7 +11,9 @@ modo, persona e workspace do `persona.json` no home da persona.
 A chave vai só no filho, como `CURSOR_API_KEY`. O scrub cobre o home da persona e os
 arquivos do workspace criados ou modificados no turno. O HOME pai não é tocado. O
 `close` apaga o home da persona, salvo `keep_home`. Chat, `auth.json`, arquivo com
-a chave ou o que não deu para ler, se sobrar depois da limpeza, recusa o turno.
+a chave ou o que não deu para ler, se sobrar depois da limpeza, recusa o turno. O
+`session-state` e qualquer outro arquivo de estado da CLI no home da persona são
+lidos pelo conteúdo antes dessa limpeza: a chave, ou leitura que falha, recusa o turno.
 """
 
 import argparse
@@ -43,6 +45,12 @@ META_NAME = 'persona.json'
 HOME_PARTS = ('.local', 'share', 'brza', 'cloud-runtime')
 CACHE_NAME = 'cloud-runtime-cache'
 READ_BLOCK = 65536
+CLI_STATE_NAMES = frozenset({
+    'session-state',
+    'cli-config.json',
+    'agent-cli-state.json',
+    'ide_state.json',
+})
 LEFTOVER_CREDENTIAL = (
     'cloud: sobrou chat, auth.json ou arquivo com a chave no home da persona. '
     'O turno foi recusado.')
@@ -144,7 +152,7 @@ class CloudRuntime:
         return meta
 
     def close(self):
-        """Apaga o home da persona. Com `keep_home`, deixa o `persona.json`. Credencial que sobrar recusa."""
+        """Apaga o home da persona. Com `keep_home`, deixa o `persona.json`. Estado da CLI com a chave, ou credencial que sobrar, recusa."""
         homes = [self._persona_path(_safe_name(label)) for label in list(self._homes)]
         key = self._key()
         leftover = False
@@ -153,8 +161,12 @@ class CloudRuntime:
             for home in homes:
                 if not os.path.isdir(home) or os.path.islink(home):
                     continue
+                state_holds_key = _cli_state_holds_key(home, key)
+                if state_holds_key:
+                    leftover = True
                 if key:
-                    self._scrub_persona(home, key, refuse_protected=False)
+                    self._scrub_persona(
+                        home, key, refuse_protected=False, spare_cli_state=state_holds_key)
                 _drop_persona_credentials(home)
                 if not self.keep_home:
                     try:
@@ -307,6 +319,8 @@ class CloudRuntime:
         binary = self._binary()
         home = self._home_for(persona)
         self._share_caches(home)
+        if _cli_state_holds_key(home, key):
+            raise CloudTurnError(LEFTOVER_CREDENTIAL) from None
         self._scrub_persona(home, key, refuse_protected=True)
         _drop_persona_credentials(home)
         _refuse_remaining_credentials(home, key)
@@ -451,10 +465,11 @@ class CloudRuntime:
             return False
         return bool(parent) and (target == parent or target.startswith(parent + os.sep))
 
-    def _scrub_persona(self, home, key, refuse_protected):
+    def _scrub_persona(self, home, key, refuse_protected, spare_cli_state=False):
         if not key or not home:
             return
-        _scrub_tree(home, key, self, workspace=None, refuse_protected=refuse_protected, touched=None)
+        _scrub_tree(home, key, self, workspace=None, refuse_protected=refuse_protected,
+                    touched=None, spare_cli_state=spare_cli_state)
 
     def _scrub_workspace(self, workspace, key, before):
         if not key or not workspace:
@@ -574,7 +589,7 @@ def _touched(path, before):
     return (st.st_mtime_ns, st.st_size) != previous[:2]
 
 
-def _scrub_tree(root, key, runtime, workspace, refuse_protected, touched):
+def _scrub_tree(root, key, runtime, workspace, refuse_protected, touched, spare_cli_state=False):
     if not root or not os.path.isdir(root) or os.path.islink(root):
         return
     for dirpath, dirnames, filenames in os.walk(root):
@@ -583,13 +598,16 @@ def _scrub_tree(root, key, runtime, workspace, refuse_protected, touched):
             path = os.path.join(dirpath, name)
             if touched is not None and not touched(path):
                 continue
-            _scrub_path(path, key, runtime, workspace, refuse_protected)
+            _scrub_path(path, key, runtime, workspace, refuse_protected,
+                        spare_cli_state=spare_cli_state, home=root)
 
 
-def _scrub_path(path, key, runtime, workspace, refuse_protected):
+def _scrub_path(path, key, runtime, workspace, refuse_protected, spare_cli_state=False, home=None):
     try:
         st = os.lstat(path)
     except OSError:
+        return
+    if spare_cli_state and home is not None and _is_cli_state(path, home):
         return
     if stat.S_ISLNK(st.st_mode):
         _scrub_link(path, key, runtime, workspace, refuse_protected)
@@ -709,6 +727,51 @@ def _path_holds_key(path, key):
     if not stat.S_ISREG(info.st_mode):
         return False
     return _contains_key(path, key, unreadable=True)
+
+
+def _is_cli_state(path, home):
+    """`session-state` e o resto do estado da CLI no home. `auth.json` sai pelo nome."""
+    name = os.path.basename(path)
+    if name == 'auth.json':
+        return False
+    if name in CLI_STATE_NAMES:
+        return True
+    parent = os.path.dirname(path)
+    return os.path.basename(parent) == 'cursor' and os.path.basename(os.path.dirname(parent)) == '.config'
+
+
+def _is_cli_state_dir(path, home):
+    try:
+        relative = os.path.relpath(path, home)
+    except ValueError:
+        return False
+    parts = [part for part in relative.split(os.sep) if part not in ('', os.curdir)]
+    if not parts:
+        return False
+    if parts[0] == '.cursor':
+        return True
+    return len(parts) >= 2 and parts[0] == '.config' and parts[1] == 'cursor'
+
+
+def _cli_state_holds_key(home, key):
+    """A chave no conteúdo do estado da CLI, ou leitura que falha, conta como presença."""
+    if not home or os.path.islink(home) or not os.path.isdir(home):
+        return False
+    blocked = False
+
+    def onerror(err):
+        nonlocal blocked
+        filename = getattr(err, 'filename', None)
+        if filename and _is_cli_state_dir(filename, home):
+            blocked = True
+
+    for dirpath, dirnames, filenames in os.walk(home, onerror=onerror):
+        dirnames[:] = [name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))]
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if _is_cli_state(path, home) and _path_holds_key(path, key):
+                return True
+    return blocked
 
 
 def _parse_payload(stdout):
