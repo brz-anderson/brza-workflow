@@ -948,6 +948,34 @@ class CloudRuntimeTest(unittest.TestCase):
         self.assertFalse((self.tmp / 'capture.json').exists())
         self.assertTrue(planted.is_file())
 
+    def test_an_unexpected_failure_still_drops_auth_json(self):
+        class Halt(BaseException):
+            pass
+
+        def boom(runtime, *_args, **_kwargs):
+            home = Path(runtime._home_for('p7'))
+            auth = home / '.config' / 'cursor' / 'auth.json'
+            auth.parent.mkdir(parents=True, exist_ok=True)
+            auth.write_text(json.dumps({'apiKey': SECRET}))
+            raise Halt('stop')
+
+        err = io.StringIO()
+        with patch.object(cloud_runtime.CloudRuntime, '_turn', boom):
+            with patch.dict(os.environ, self.env(), clear=False):
+                os.environ.pop('CURSOR_API_KEY', None)
+                with redirect_stderr(err):
+                    with self.assertRaises(Halt):
+                        cloud_runtime.main([
+                            'open', '--persona', 'p7', '--model', MODEL,
+                            '--workspace', str(self.tmp / 'workspace'), '--prompt', PROMPT,
+                        ])
+        auth = (
+            Path(self.env()['HOME']) / '.local' / 'share' / 'brza' / 'cloud-runtime'
+            / 'p7' / '.config' / 'cursor' / 'auth.json')
+        self.assertFalse(auth.exists())
+        self.assertNotIn('Traceback', err.getvalue())
+        self.assertNotIn(SECRET, err.getvalue())
+
     def test_readable_session_state_with_the_key_refuses_before_an_orphan_turn(self):
         runtime = self.runtime_for()
         home = runtime._home_for('p7')

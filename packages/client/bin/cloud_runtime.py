@@ -863,21 +863,22 @@ def main(argv=None):
     turn = None
     error = None
     try:
-        if args.command == 'open':
-            turn = runtime.open({
-                'persona': args.persona, 'model': args.model, 'workspace': args.workspace,
-                'mode': args.mode, 'prompt': args.prompt,
-            })
-        else:
-            if args.model or args.mode:
-                runtime.override_meta(args.session, model=args.model, mode=args.mode)
-            turn = runtime.send(args.session, args.prompt)
-    except (CloudTurnError, BrzaError) as exc:
-        error = exc
-    try:
-        runtime.close()
-    except CloudTurnError as exc:
-        if error is None:
+        try:
+            if args.command == 'open':
+                turn = runtime.open({
+                    'persona': args.persona, 'model': args.model, 'workspace': args.workspace,
+                    'mode': args.mode, 'prompt': args.prompt,
+                })
+            else:
+                if args.model or args.mode:
+                    runtime.override_meta(args.session, model=args.model, mode=args.mode)
+                turn = runtime.send(args.session, args.prompt)
+        except (CloudTurnError, BrzaError) as exc:
+            error = exc
+    finally:
+        try:
+            runtime.close()
+        except CloudTurnError as exc:
             error = exc
     if error is not None:
         code = getattr(error, 'returncode', 1)
