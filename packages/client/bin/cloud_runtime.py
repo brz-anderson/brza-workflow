@@ -30,6 +30,7 @@ fica `0700` e arquivo `0600`.
 """
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -845,10 +846,16 @@ def _config_chats(home):
 
 
 def _is_real_dir(path):
+    """Diretório real, sem seguir link.
+
+    ENOENT, ENOTDIR e ELOOP contam como ausência. Outro erro de leitura recusa.
+    """
     try:
         info = os.lstat(path)
-    except OSError:
-        return False
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return False
+        raise CloudTurnError(CHAT_UNREADABLE) from None
     return stat.S_ISDIR(info.st_mode)
 
 

@@ -5,6 +5,7 @@ Nada aqui chama o `agent` de verdade nem lê `BRZA_CURSOR_API_KEY` do ambiente.
 
     PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.cli.test_cloud_runtime
 """
+import errno
 import fcntl
 import hashlib
 import io
@@ -1785,6 +1786,57 @@ class CloudRuntimeTest(unittest.TestCase):
         self.assertEqual(meta['session_id'], opened.session_id)
         self.assertEqual(meta['persona'], 'p7')
         self.assertEqual(meta['model'], MODEL)
+
+    def test_send_keeps_the_id_when_a_parent_cannot_be_searched(self):
+        runtime = self.runtime_for(keep_home=True)
+        opened = runtime.open(self.spec())
+        home = Path(runtime._home_for('p7'))
+        chats = home / '.config' / 'cursor' / 'chats'
+        bucket = next(path for path in chats.iterdir() if path.is_dir())
+        cases = (
+            ('bucket', bucket, 0),
+            ('cursor', home / '.config' / 'cursor', 0),
+            ('config', home / '.config', 0),
+            ('chats-read', chats, 0o400),
+        )
+        before = (self.tmp / 'capture.json').read_text(encoding='utf-8')
+        persona = home / 'persona.json'
+        for name, path, mode in cases:
+            with self.subTest(case=name):
+                meta = json.loads(persona.read_text(encoding='utf-8'))
+                meta['session_id'] = opened.session_id
+                persona.write_text(json.dumps(meta), encoding='utf-8')
+                os.chmod(persona, 0o600)
+                runtime._sessions[opened.session_id] = dict(meta)
+                saved = path.stat().st_mode & 0o777
+                os.chmod(path, mode)
+                try:
+                    with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
+                        runtime.send(opened.session_id, 'de novo')
+                finally:
+                    os.chmod(path, saved)
+                message = str(caught.exception)
+                self.assertEqual(message, cloud_runtime.CHAT_UNREADABLE)
+                self.assertNotIn('\n', message)
+                self.assertNotIn(cloud_runtime.SESSION_EXPIRED, message)
+                self.assertEqual((self.tmp / 'capture.json').read_text(encoding='utf-8'), before)
+                meta = json.loads((home / 'persona.json').read_text(encoding='utf-8'))
+                self.assertEqual(meta['session_id'], opened.session_id)
+                self.assertEqual(meta['persona'], 'p7')
+
+    def test_is_real_dir_treats_only_absence_as_missing(self):
+        for code in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            with self.subTest(code=code):
+                with patch('cloud_runtime.os.lstat', side_effect=OSError(code, 'ausente')):
+                    self.assertFalse(cloud_runtime._is_real_dir(str(self.tmp / 'ausente')))
+        for code in (errno.EACCES, errno.EIO):
+            with self.subTest(code=code):
+                with patch('cloud_runtime.os.lstat', side_effect=OSError(code, 'leitura')):
+                    with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
+                        cloud_runtime._is_real_dir(str(self.tmp / 'leitura'))
+                    message = str(caught.exception)
+                    self.assertEqual(message, cloud_runtime.CHAT_UNREADABLE)
+                    self.assertNotIn('\n', message)
 
     def test_close_leaves_the_turn_files_until_the_other_process_releases(self):
         ready = self.tmp / 'ready'
