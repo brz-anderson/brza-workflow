@@ -29,6 +29,7 @@ WHY = {
     "norma-comum": "a norma comum se edita no `core/` do brza-workflow e chega pelo `brza sync`, e só a local se grava na "
                    "branch da norma (A3 do P9)",
     "exemplo": "o exemplo de workstream do glossário deixa de ser o do brza-workspace",
+    "codigo-ingles": "o código do ecossistema é em inglês; o pt-BR fica na docstring e na mensagem ao usuário",
     "aspas": "a regra dos blocos de shell manda aspas em caminho e expansão, depois do `head $(which brza)` sem aspas de "
              "2026-11-02: o caminho do app tem espaço, e o bloco roda em bash",
     "feedback": "o gênero `work/feedbacks/`, uma nota por execução e sem `status`, com as cinco seções e model, effort "
@@ -129,6 +130,17 @@ o que é só de lá.""", ""),
 """),
 
     # --- AGENTS.md
+    Difference("AGENTS.md", "codigo-ingles",
+               """descrição e o corpo seguem em português.
+
+**Comando para quem pediu rodar""",
+               """descrição e o corpo seguem em português.
+
+**Todo código do ecossistema BrzA é em inglês** — nome de arquivo, módulo, função, método, classe, variável e chave de
+dado, no workspace, no código do app e no `brza-workflow`. O pt-BR fica só nas docstrings e no texto
+que volta ao usuário, como a mensagem de erro ou a saída de um comando.
+
+**Comando para quem pediu rodar"""),
     Difference("AGENTS.md", "aspas",
                """num terminal do worktree do chat, nas cercas `sh`, `bash`, `zsh`, `shell` e `console`.
 """,

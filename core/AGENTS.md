@@ -10,7 +10,7 @@ agente, de _subagente por papel_ e de skill nasce em inglês**, em kebab-case, c
 descrição e o corpo seguem em português.
 
 **Todo código do ecossistema BrzA é em inglês** — nome de arquivo, módulo, função, método, classe, variável e chave de
-dado, no `brza-workspace`, no `brza-studio`, no `brza-workflow` e nas skills. O pt-BR fica só nas docstrings e no texto
+dado, no workspace, no código do app e no `brza-workflow`. O pt-BR fica só nas docstrings e no texto
 que volta ao usuário, como a mensagem de erro ou a saída de um comando.
 
 **Comando para quem pediu rodar vai em bloco cercado com a linguagem de shell** — ` ```bash `, um comando por bloco
