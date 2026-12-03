@@ -75,6 +75,8 @@ class DoctorTest(unittest.TestCase):
         self.settings = self.workspace / '.claude' / 'settings.json'
         self.settings.write_text(json.dumps({'hooks': {'Stop': [{'hooks': [
             {'type': 'command', 'command': 'python3 "${BRZA_WORKSPACE}/.claude/hooks/measure.py" turn || true'}]}]}}))
+        (self.workspace / '.measurements').mkdir()
+        self.answers = {}  # o Python que não responde, pelo nome; o resto responde
 
         self.bin = self.base / 'bin'
         self.bin.mkdir()
@@ -114,9 +116,11 @@ class DoctorTest(unittest.TestCase):
                   patch.dict(GLOBALS, {'APP': self.app, 'DEV_PROFILE': self.dev_profile,
                                        'git_ident': lambda kind: self.ident,
                                        'git_config_email': lambda: self.config_email,
+                                       'python_answers': lambda command: self.answers.get(command, True),
                                        'which': lambda name: self.pnpm if name == 'pnpm' else None})):
             p.start()
             self.addCleanup(p.stop)
+        os.environ.pop('BRZA_PYTHON', None)  # a da máquina que roda a suíte não entra; o patch.dict a devolve
 
     def register(self, root: Path, code: Path):
         self.registry.parent.mkdir(parents=True, exist_ok=True)
@@ -150,8 +154,61 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertNotIn('ERRO', out)
         self.assertNotIn('AVISO', out)
-        for check in ('identidade', 'medição', 'links', 'registro', 'chat', 'pnpm', 'perfil', 'app'):
+        for check in ('identidade', 'medição', 'python dos hooks', 'links', 'registro', 'chat', 'pnpm', 'perfil', 'app'):
             self.assertTrue(self.line(out, check).startswith('ok'), out)
+
+    def hooks_through_python_sh(self):
+        self.settings.write_text(json.dumps({'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command':
+            'sh "${BRZA_WORKSPACE:-$CLAUDE_PROJECT_DIR}/.claude/hooks/python.sh" measure.py turn || true'}]}]}}))
+
+    def test_python3_of_the_store_with_the_old_command_is_an_error_that_asks_for_the_sync(self):
+        self.answers['python3'] = False
+        code, out = self.run_doctor()
+        self.assertEqual(code, 1, out)
+        line = self.line(out, 'python dos hooks')
+        self.assertTrue(line.startswith('ERRO'), out)
+        self.assertIn('(python3)', line)
+        self.assertIn('BRZA_PYTHON', out)
+        self.assertIn('brza sync', out)
+
+    def test_python_sh_falls_to_python_when_python3_does_not_answer(self):
+        self.hooks_through_python_sh()
+        self.answers['python3'] = False
+        _, out = self.run_doctor()
+        line = self.line(out, 'python dos hooks')
+        self.assertTrue(line.startswith('ok'), out)
+        self.assertIn('os hooks rodam com o python,', line)
+
+    def test_no_python_answering_through_python_sh_is_an_error_without_the_sync(self):
+        self.hooks_through_python_sh()
+        self.answers.update(python3=False, python=False)
+        code, out = self.run_doctor()
+        self.assertEqual(code, 1, out)
+        line = self.line(out, 'python dos hooks')
+        self.assertIn('(python3, python)', line)
+        self.assertNotIn('brza sync', out)
+
+    def test_brza_python_that_does_not_answer_is_an_error_even_with_python3_answering(self):
+        self.hooks_through_python_sh()
+        os.environ['BRZA_PYTHON'] = '/opt/sumiu/python'
+        self.answers['/opt/sumiu/python'] = False
+        code, out = self.run_doctor()
+        self.assertEqual(code, 1, out)
+        self.assertIn('(/opt/sumiu/python)', self.line(out, 'python dos hooks'))
+
+    def test_workspace_with_hooks_and_without_measurements_is_a_warning(self):
+        (self.workspace / '.measurements').rmdir()
+        _, out = self.run_doctor()
+        line = self.line(out, 'python dos hooks')
+        self.assertTrue(line.startswith('AVISO'), out)
+        self.assertIn('.measurements', line)
+
+    def test_settings_without_core_hooks_has_no_python_to_check(self):
+        self.settings.write_text(json.dumps({'env': {}}))
+        (self.workspace / '.measurements').rmdir()
+        self.answers.update(python3=False, python=False)
+        _, out = self.run_doctor()
+        self.assertTrue(self.line(out, 'python dos hooks').startswith('ok'), out)
 
     def test_sem_workspace_o_que_precisa_dele_e_erro_e_o_resto_segue(self):  # A5: sem o legado de nome fixo
         with patch.object(runtime, 'WORKSPACE', None):

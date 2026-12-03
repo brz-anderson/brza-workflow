@@ -59,7 +59,7 @@ def markdown_of(base):
     for directory, _, files in os.walk(base):
         for name in files:
             if name.endswith(".md"):
-                found.append(os.path.relpath(os.path.join(directory, name), base))
+                found.append(os.path.relpath(os.path.join(directory, name), base).replace(os.sep, "/"))
     return sorted(found)
 
 
@@ -183,9 +183,26 @@ class GoldenRenderTest(unittest.TestCase):
                         self.assertIsNone(re.search(r"\{\{(workspace|author|code)\.[a-z_]+\}\}", read(directory, name)))
 
 
+# A diferença dos hooks sobre a `master` de ouro: desde 2026-12-03, o comando roda o script pelo `python.sh`, que cai no
+# `python` quando o `python3` não responde (o atalho da Microsoft Store), no lugar do `${BRZA_PYTHON:-python3}`.
+HOOK_PYTHON = re.compile(r'\$\{BRZA_PYTHON:-python3\} "(\$\{BRZA_WORKSPACE:-\$CLAUDE_PROJECT_DIR\})/\.claude/hooks/'
+                         r'([a-z_]+\.py)"')
+
+
+def through_python_sh(hooks):
+    """Os hooks da `master` de ouro com o comando que passa pelo `python.sh`."""
+    for groups in hooks.values():
+        for group in groups:
+            for hook in group["hooks"]:
+                hook["command"] = HOOK_PYTHON.sub(r'sh "\1/.claude/hooks/python.sh" \2', hook["command"])
+    return hooks
+
+
 class SettingsGoldenTest(unittest.TestCase):
     def master(self):
-        return json.loads(read(GOLDEN, "master-settings.json"))
+        master = json.loads(read(GOLDEN, "master-settings.json"))
+        through_python_sh(master["hooks"])
+        return master
 
     def test_the_hooks_file_carries_the_hooks_key_of_the_master_and_only_it(self):
         doc = json.loads(read(CORE, ".claude", "settings.hooks.json"))

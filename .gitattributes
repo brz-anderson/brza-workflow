@@ -1,0 +1,3 @@
+# O sh do núcleo e do bin/ não roda com CRLF: num clone do Windows com core.autocrlf, ele sai com LF.
+*.sh text eol=lf
+bin/brza text eol=lf
