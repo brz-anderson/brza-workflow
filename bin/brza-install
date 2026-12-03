@@ -43,6 +43,7 @@ Para desfazer: apague o link e esvazie o comando do Claude em Configurações �
 """
 import argparse
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -105,23 +106,31 @@ def expected_links() -> list[tuple[str, Path]]:
     return out
 
 
+def shell_token(text: str) -> str:
+    """Um argumento de sh entre aspas simples. Aspas, cifrão e crase ficam literais; quebra de linha não cabe no sh."""
+    if any(ch in text for ch in '\n\r\0'):
+        raise ValueError('o caminho do brza install não cabe numa linha')
+    return shlex.quote(text)
+
+
 def wrapper_text(name: str, source: Path) -> str:
     """O sh que, no Windows, fica no lugar do link: roda o alvo Python com o Python que responde, na ordem do
-    `.claude/hooks/python.sh`, e o alvo sh direto."""
+    `.claude/hooks/python.sh`, e o alvo sh direto. O caminho vai entre aspas simples."""
     target = source.resolve().as_posix()
+    quoted = shell_token(target)
     head = f'#!/bin/sh\n{WRAPPER_MARK}{target}\n# Escrito pelo brza install no Windows, no lugar do link.\n'
     with open(source, encoding='utf-8', errors='replace') as f:
         python = 'python' in f.readline()
     if not python:
-        return head + f'exec "{target}" "$@"\n'
+        return head + f'exec {quoted} "$@"\n'
     return head + (
         '# O Python: a BRZA_PYTHON; senão o python3 que responde (o do PATH pode ser o atalho da Microsoft Store); senão\n'
         '# o python. O PYTHONUTF8=1 tira o cp1252 da leitura, da escrita e da saída.\n'
-        f'[ -n "$BRZA_PYTHON" ] && PYTHONUTF8=1 exec "$BRZA_PYTHON" "{target}" "$@"\n'
+        f'[ -n "$BRZA_PYTHON" ] && PYTHONUTF8=1 exec "$BRZA_PYTHON" {quoted} "$@"\n'
         'for py in python3 python; do\n'
-        f'  "$py" -c \'\' </dev/null >/dev/null 2>&1 && PYTHONUTF8=1 exec "$py" "{target}" "$@"\n'
+        f'  "$py" -c \'\' </dev/null >/dev/null 2>&1 && PYTHONUTF8=1 exec "$py" {quoted} "$@"\n'
         'done\n'
-        f'echo "{name}: nenhum Python responde; defina a BRZA_PYTHON" >&2\n'
+        f'echo {shell_token(name + ": nenhum Python responde; defina a BRZA_PYTHON")} >&2\n'
         'exit 127\n')
 
 

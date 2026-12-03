@@ -11,6 +11,13 @@
 [ $# -gt 0 ] || { echo "uso: brza <subcomando> [argumentos]" >&2; exit 2; }
 sub=$1
 shift
+# O subcomando é só letras minúsculas, números e hífen. O comando é o brza-<sub> do PATH.
+case $sub in
+  ''|*[!a-z0-9-]*|-*|*-)
+    echo "brza: subcomando desconhecido: $sub" >&2
+    exit 2
+    ;;
+esac
 cmd=$(command -v "brza-$sub") || { echo "brza: subcomando desconhecido: $sub (sem brza-$sub no PATH)" >&2; exit 2; }
 
 if [ -n "$BRZA_PYTHON" ]; then

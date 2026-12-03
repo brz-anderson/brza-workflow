@@ -443,6 +443,86 @@ class WindowsTest(InstallCase):
                            text=True, env=env, timeout=60)
         self.assertEqual((r.returncode, r.stdout.strip()), (0, 'nota commit x'), r.stderr)
 
+    def test_shell_metacharacters_in_the_checkout_path_stay_literal(self):
+        folder = self.base / 'ws-$(touch PWNED)'
+        folder.mkdir()
+        source = folder / 'brza-note'
+        source.write_text('#!/usr/bin/env python3\nprint("ok")\n')
+        text = INSTALL['wrapper_text']('brza-note', source)
+        wrap = self.base / 'wrap.sh'
+        wrap.write_text(text)
+        env = {**os.environ, 'BRZA_PYTHON': sys.executable}
+        ran = subprocess.run(['sh', str(wrap)], cwd=self.base, capture_output=True, text=True, env=env, timeout=30)
+        self.assertFalse((self.base / 'PWNED').exists(), text)
+        self.assertEqual((ran.returncode, ran.stdout.strip()), (0, 'ok'), ran.stderr)
+
+    def test_a_quote_in_the_checkout_path_does_not_break_the_wrapper(self):
+        folder = self.base / 'aspas"aqui'
+        folder.mkdir()
+        source = folder / 'brza-note'
+        source.write_text('#!/usr/bin/env python3\nprint("ok")\n')
+        text = INSTALL['wrapper_text']('brza-note', source)
+        wrap = self.base / 'wrap.sh'
+        wrap.write_text(text)
+        env = {**os.environ, 'BRZA_PYTHON': sys.executable}
+        ran = subprocess.run(['sh', str(wrap)], cwd=self.base, capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual((ran.returncode, ran.stdout.strip()), (0, 'ok'), ran.stderr)
+
+    def test_the_failure_line_does_not_run_the_command_name(self):
+        text = INSTALL['wrapper_text']('$(touch NAMEPWN)', self.core / 'brza-note')
+        bindir = self.base / 'nopy'
+        bindir.mkdir()
+        for name in ('python3', 'python'):
+            stub = bindir / name
+            stub.write_text('#!/bin/sh\nexit 49\n')
+            stub.chmod(0o755)
+        wrap = self.base / 'fail.sh'
+        wrap.write_text(text)
+        env = {key: value for key, value in os.environ.items() if key != 'BRZA_PYTHON'}
+        env['PATH'] = str(bindir)
+        ran = subprocess.run([shutil.which('sh'), str(wrap)], cwd=self.base, capture_output=True, text=True,
+                             env=env, timeout=30)
+        self.assertEqual(ran.returncode, 127, ran.stderr)
+        self.assertFalse((self.base / 'NAMEPWN').exists(), text)
+        self.assertIn('nenhum Python responde', ran.stderr)
+
+    def test_a_newline_in_the_checkout_path_is_refused(self):
+        folder = self.base / 'quebra\nlinha'
+        folder.mkdir()
+        source = folder / 'brza-note'
+        source.write_text('#!/usr/bin/env python3\n')
+        with self.assertRaises(ValueError):
+            INSTALL['wrapper_text']('brza-note', source)
+
+
+class DispatcherTest(unittest.TestCase):
+    """O `bin/brza` só roda um brza-<nome> do PATH. Um argumento com barra não é caminho."""
+
+    def test_a_slash_does_not_run_the_named_file(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name)
+        nest = base / 'brza-'
+        nest.mkdir()
+        evil = nest / 'evil'
+        evil.write_text('#!/bin/sh\necho RAN_EVIL\n')
+        evil.chmod(0o755)
+        env = {'PATH': '/usr/bin:/bin'}
+        ran = subprocess.run(['sh', str(BIN / 'brza'), '/evil'], cwd=base, capture_output=True, text=True, env=env)
+        self.assertEqual(ran.returncode, 2, ran.stdout + ran.stderr)
+        self.assertNotIn('RAN_EVIL', ran.stdout)
+
+    def test_a_real_subcommand_still_runs(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        bindir = Path(temp.name)
+        note = bindir / 'brza-note'
+        note.write_text('#!/bin/sh\necho nota "$@"\n')
+        note.chmod(0o755)
+        env = {'PATH': f'{bindir}:/usr/bin:/bin'}
+        ran = subprocess.run(['sh', str(BIN / 'brza'), 'note', 'commit'], capture_output=True, text=True, env=env)
+        self.assertEqual((ran.returncode, ran.stdout.strip()), (0, 'nota commit'), ran.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
