@@ -7,6 +7,8 @@ Confere a forma das notas contra a norma do work/README.md e do plans/README.md.
          está quebrado, e o origin_ref de plano também se procura lá; [[wikilink]] fora de código;
          status fora do vocabulário; campo obrigatório ausente em nota datada de CUTOFF em diante;
          plano aberto fora do molde do plans/README.md — o frontmatter, o Retomar e as seções (plan_findings);
+         Retomar de plano aberto acima de RETOMAR_MAX_CHARS ou com mais de RETOMAR_MAX_STAMPS carimbo de data ou hora
+         em negrito; linha física acima de PLAN_LINE_MAX_CHARS num arquivo da pasta do plano aberto;
          plano, issue ou decisão aberta de DESCRIPTION_FROM em diante sem o campo `description`, que o índice da master
          (`.brza/index.jsonl`) guarda; a nota anterior entra no índice com o H1 e não é cobrada;
          nota de work/feedbacks/ sem uma das cinco seções, fora da ordem, com model ou effort vazio, ou com result
@@ -56,6 +58,16 @@ PHASE_STATUS = {"interview": "open", "design": "open", "execution": "in_progress
                 "blocked": "open", "closed": "done", "dropped": "dropped"}
 ORIGINS = {"issue", "decision", "plan", "request"}
 HOURS = ("estimate_h", "executed_h", "remaining_h")
+# O Retomar do plano aberto é estado, não diário (plans/README.md): até RETOMAR_MAX_CHARS de texto, contado depois do
+# rótulo e com as linhas de continuação juntadas por um espaço, e no máximo RETOMAR_MAX_STAMPS trecho em negrito com data
+# ou hora — dois carimbos são texto empilhado. Nenhuma linha física dos arquivos do plano aberto passa de
+# PLAN_LINE_MAX_CHARS, que o teto de linhas do plano não enxerga. Fixados aqui e no plans/README.md.
+RETOMAR_MAX_CHARS = 400
+RETOMAR_MAX_STAMPS = 1
+PLAN_LINE_MAX_CHARS = 2000
+RETOMAR_LABEL = "- **Retomar:**"
+BOLD = re.compile(r"\*\*([^*\n]+?)\*\*")
+STAMP = re.compile(r"\d{4}-\d{2}-\d{2}|(?<![\d/])\d{1,2}/\d{1,2}(?![\d/])|(?<!\d)\d{1,2}(?::|h)\d{2}(?!\d)")
 # A linha do ## Worklogs leva o link do worklog a partir deste dia: o seguinte ao da criação do checador, fixado aqui e no
 # plans/README.md. Sem ele, a regra não cobraria linha nenhuma. Também o padrão sem manifesto; com ele, vale o
 # `checker.worklogs_link_from`, ou o `workspace.born`.
@@ -606,8 +618,11 @@ def plan_findings(root, rel, full, fm, text, linking, workstreams=None):
     lines = body.split("\n")
     title = next((i for i, line in enumerate(lines) if line.startswith("# ")), None)
     first = next((line for line in lines[title + 1:] if line.strip()), "") if title is not None else ""
-    if not first.startswith("- **Retomar:**"):
+    if not first.startswith(RETOMAR_LABEL):
         errors.append(("retomar-not-first", rel, first[:60]))
+    start = next((i for i, line in enumerate(lines) if line.startswith(RETOMAR_LABEL)), None)
+    if start is not None:
+        errors.extend(retomar_findings(rel, lines, start))
 
     worklogs = section(body, "## Worklogs")
     if worklogs is None:
@@ -631,6 +646,38 @@ def plan_findings(root, rel, full, fm, text, linking, workstreams=None):
                 continue
             warnings.append(("backlink-missing", rel, note_rel))
     return errors, warnings
+
+
+def retomar_text(lines, start):
+    """O texto do Retomar que abre em `lines[start]`: o da linha do rótulo, depois dele, e o das linhas de continuação —
+    as recuadas que seguem, até a linha em branco ou a que não é recuada —, juntados por um espaço."""
+    parts = [lines[start][len(RETOMAR_LABEL):].strip()]
+    for line in lines[start + 1:]:
+        if not line.strip() or not line[:1].isspace():
+            break
+        parts.append(line.strip())
+    return " ".join(p for p in parts if p)
+
+
+def retomar_findings(rel, lines, start):
+    """Os erros do Retomar que virou diário: o texto acima do teto e os carimbos de data ou hora em negrito."""
+    errors = []
+    text = retomar_text(lines, start)
+    if len(text) > RETOMAR_MAX_CHARS:
+        errors.append(("retomar-too-long", rel, f"{len(text)} caracteres; o teto é {RETOMAR_MAX_CHARS}: o Retomar é "
+                       "estado — onde parou, o próximo passo, os executores abertos, o que aguarda —, e o histórico vai "
+                       "ao worklog"))
+    stamps = [b for b in BOLD.findall(text) if STAMP.search(b)]
+    if len(stamps) > RETOMAR_MAX_STAMPS:
+        errors.append(("retomar-stacked", rel, f"{len(stamps)} carimbos de data ou hora em negrito "
+                       f"({', '.join(stamps[:3])}): o Retomar se reescreve no lugar, nunca empilhado"))
+    return errors
+
+
+def long_line_findings(rel, text):
+    """As linhas físicas de `text` acima de PLAN_LINE_MAX_CHARS."""
+    return [("plan-line-too-long", rel, f"linha {n}: {len(line)} caracteres; o teto é {PLAN_LINE_MAX_CHARS}")
+            for n, line in enumerate(text.split("\n"), 1) if len(line) > PLAN_LINE_MAX_CHARS]
 
 
 def created_on(fm):
@@ -807,6 +854,11 @@ def check(root):
         found_errors, found_warnings = plan_findings(root, rel, full, fm, text, linking, workstreams)
         errors.extend(found_errors)
         warnings.extend(found_warnings)
+        # A linha gigante vale nos arquivos da pasta do plano aberto: -plan, -interview, -design
+        folder = rel.rsplit("/", 1)[0] + "/"
+        for other, other_text in texts_on_disk.items():
+            if other.startswith(folder):
+                errors.extend(long_line_findings(other, other_text))
 
     return all_files, errors, warnings, broken
 

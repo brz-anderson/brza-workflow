@@ -362,6 +362,18 @@ PLAN_CASES = {
     "922": ([("- 2026-10-29 — P1 feito.\n  [O dia](../../work/worklogs/2026-10-29-dia.md)",
               "- 2026-10-28 — P1 feito, sem o link.\n- 2026-10-29 — P1 feito.\n  [O dia](../../work/worklogs/2026-10-29-dia.md)")],
             {"worklog-line-without-link"}),
+    # O Retomar é estado: o teto conta o texto depois do rótulo, com as linhas de continuação, e barra o empilhado
+    "923": ([("- **Retomar:** o P2 em andamento", "- **Retomar:** " + "x" * (cn.RETOMAR_MAX_CHARS + 1))],
+            {"retomar-too-long"}),
+    "924": ([("- **Retomar:** o P2 em andamento", "- **Retomar:** " + "y" * (cn.RETOMAR_MAX_CHARS // 2)
+              + "\n  " + "z" * (cn.RETOMAR_MAX_CHARS // 2))], {"retomar-too-long"}),
+    "925": ([("- **Retomar:** o P2 em andamento", "- **Retomar:** o P2 em andamento.\n  **2026-12-01 10:06:** o P1 "
+              "fechou. **03/12:** a rodada R2 respondida")], {"retomar-stacked"}),
+    "926": ([("- **Retomar:** o P2 em andamento", "- **Retomar:** **2026-12-03:** o P2 em andamento, com o **P3** e a "
+              "**R1.2** à espera")], set()),
+    "927": ([("- **Retomar:** o P2 em andamento", "- **Retomar:** " + "w" * cn.RETOMAR_MAX_CHARS)], set()),
+    # A linha física gigante, em qualquer ponto do -plan aberto
+    "928": ([("- [x] feito;", "- [x] " + "v" * cn.PLAN_LINE_MAX_CHARS + "\n- [x] feito;")], {"plan-line-too-long"}),
 }
 
 PLAN_NOTES = {
@@ -371,8 +383,10 @@ PLAN_NOTES = {
     "work/reviews/pln-900-parecer.md": "---\nstatus: done\nopened: 2026-10-29\ncompleted: 2026-10-29\n---\n# REV: Do PLN-900\n[PLN-900](../../plans/PLN-900-x/PLN-900-plan.md)\n\n### A1 — Achado\n\n**Evidência:** `x.py:1`.\n",
     "work/decisions/uma-decisao.md": "---\nstatus: open\nopened: 2026-10-27\ntrigger: quando vier\n---\n# Uma decisão\n[PLN-900](../../plans/PLN-900-x/PLN-900-plan.md)\n",
     "plans/PLN-900-x/PLN-900-design.md": "# PLN-900 — Desenho\n\nDo [PLN-900: Conforme](PLN-900-plan.md).\n",
-    # O plano fechado não é conferido pelas regras do plano aberto, mesmo fora do molde
-    "plans/PLN-930-fechado/PLN-930-plan.md": "---\nstatus: done\nopened: 2026-10-26\ncompleted: 2026-10-27\n---\n\n# PLN-930: Fechado\n\nSem Retomar, sem phase e sem Worklogs.\n",
+    # O plano fechado não é conferido pelas regras do plano aberto, mesmo fora do molde e com a linha gigante
+    "plans/PLN-930-fechado/PLN-930-plan.md": "---\nstatus: done\nopened: 2026-10-26\ncompleted: 2026-10-27\n---\n\n# PLN-930: Fechado\n\nSem Retomar, sem phase e sem Worklogs.\n" + "u" * (cn.PLAN_LINE_MAX_CHARS + 1) + "\n",
+    # A linha gigante no -interview do plano aberto também é erro, no arquivo dela
+    "plans/PLN-900-x/PLN-900-interview.md": "# PLN-900 — Entrevista\n\n" + "t" * (cn.PLAN_LINE_MAX_CHARS + 1) + "\n",
     # Linkado por um worklog, uma issue, um parecer e uma decisão que não estão nas seções dele: os avisos
     "plans/PLN-940-sem-volta/PLN-940-plan.md": PLAN.replace("PLN-900: Conforme", "PLN-940: Sem volta"),
     "work/worklogs/2026-10-29-outro.md": "# Outro dia\n[PLN-940](../../plans/PLN-940-sem-volta/PLN-940-plan.md)\n",
@@ -425,6 +439,9 @@ def check_plan_rules():
         rel = f"plans/PLN-{number}-caso/PLN-{number}-plan.md"
         found = rules(errors, rel)
         expect(f"PLN-{number}: {', '.join(sorted(expected)) or 'sem erro'}", found == expected, found)
+    interview = "plans/PLN-900-x/PLN-900-interview.md"
+    expect("linha gigante no -interview do plano aberto é erro", rules(errors, interview) == {"plan-line-too-long"},
+           rules(errors, interview))
     closed = "plans/PLN-930-fechado/PLN-930-plan.md"
     expect("plano done fora do molde fica isento", not rules(errors + warnings, closed),
            rules(errors + warnings, closed))
