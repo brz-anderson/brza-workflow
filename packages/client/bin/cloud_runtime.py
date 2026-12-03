@@ -9,11 +9,28 @@ chamada falha por `require_capability` e nomeia o runtime e a capacidade.
 modo, persona e workspace do `persona.json` no home da persona.
 
 A chave vai só no filho, como `CURSOR_API_KEY`. O scrub cobre o home da persona e os
-arquivos do workspace criados ou modificados no turno. O HOME pai não é tocado. O
-`close` apaga o home da persona, salvo `keep_home`.
+arquivos do workspace criados ou modificados no turno. O HOME pai não é tocado.
+Entre turnos, `keep_home` deixa só o `persona.json`, os symlinks de cache e o
+diretório da sessão ativa, em `.config/cursor/chats` e em
+`.cursor/projects/*/agent-transcripts`. `close(final=True)` deixa só o `persona.json`.
+`keep_home` falso apaga o home. Arquivo que ficar fora dessa lista recusa o turno. No
+`open` e no `close`, a mesma lista vale para a persona órfã, e só com `LOCK_EX` sem
+espera. Se o lock não vier, esse home fica intocado. Sem lock, o store sai pelo mtime.
+O TTL fica entre 1 h e 7 d (`BRZA_CLOUD_ORPHAN_TTL`, em segundos); valor inválido ou
+fora da faixa recusa numa linha. mtime no futuro conta como expirado. Sobra na órfã
+vira uma linha e o turno da outra persona segue. O `send` só usa o id ativo se o
+diretório `.config/cursor/chats/*/<id>` existe. A conferência se repete com o lock
+já seguro, antes de subir o agent. Sem o diretório, o id sai do `persona.json`.
+Sem leitura, o id fica e o turno é recusado. O lock mora fora do home, num diretório `0700` que não é
+symlink, e não é apagado. Arquivo de estado da CLI é lido pelo conteúdo antes da
+limpeza: a chave, ou
+leitura que falha, recusa o turno, e o arquivo sai quando a remoção dá. Chat,
+`auth.json` ou a chave que continuar no home também recusa. Depois do turno, diretório
+fica `0700` e arquivo `0600`.
 """
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -25,6 +42,11 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # sem flock, a órfã não é limpa
+    fcntl = None
 
 from agent_runtime import ABSENT, MissingCapability, SessionRecord, absent_metric, require_capability
 from brza_runtime import BrzaError
@@ -42,6 +64,34 @@ META_NAME = 'persona.json'
 HOME_PARTS = ('.local', 'share', 'brza', 'cloud-runtime')
 CACHE_NAME = 'cloud-runtime-cache'
 READ_BLOCK = 65536
+CLI_STATE_NAMES = frozenset({
+    'session-state',
+    'cli-config.json',
+    'agent-cli-state.json',
+    'ide_state.json',
+})
+LEFTOVER_CREDENTIAL = (
+    'cloud: havia chat, auth.json ou arquivo com a chave no home da persona. '
+    'O que deu para apagar saiu, e o turno foi recusado.')
+CHAT_KEY_WARNING = 'cloud: o store do chat continha a chave e foi apagado.'
+TRANSCRIPT_KEY_WARNING = 'cloud: o transcript continha a chave e foi apagado.'
+OUTSIDE_ALLOWLIST = (
+    'cloud: ficou arquivo fora da lista do home da persona. O turno foi recusado.')
+ORPHAN_TTL_S = 24 * 60 * 60
+ORPHAN_TTL_MIN_S = 60 * 60
+ORPHAN_TTL_MAX_S = 7 * 24 * 60 * 60
+ORPHAN_TTL_ERROR = (
+    'cloud: BRZA_CLOUD_ORPHAN_TTL precisa ser um inteiro entre 1 hora e 7 dias.')
+ORPHAN_LEFTOVER_WARNING = (
+    'cloud: a persona órfã ficou com sobra no home. A limpeza seguiu.')
+SESSION_EXPIRED = 'cloud: a sessão expirou ou foi fechada; abra uma nova.'
+CHAT_UNREADABLE = 'cloud: não deu para ler o diretório do chat da sessão.'
+LOCK_IN_USE = 'cloud: o home da persona já está em uso neste processo.'
+LOCK_UNAVAILABLE = 'cloud: este sistema não trava o home da persona.'
+LOCK_DIR_REFUSED = 'cloud: o diretório de locks da persona não está fechado.'
+LOCK_NAME = '.persona.lock'
+LOCK_DIR = 'cloud-runtime-locks'
+_PROCESS_LOCKS = {}
 CACHE_DIRS = (
     '.npm',
     '.bun',
@@ -74,13 +124,15 @@ class Turn:
 class CloudRuntime:
     name = RUNTIME_NAME
 
-    def __init__(self, env=None, log_path=None, timeout_s=180, keep_home=False):
+    def __init__(self, env=None, log_path=None, timeout_s=180, keep_home=False, orphan_ttl_s=None):
         self.env = os.environ if env is None else env
         self.log_path = _default_log(self.env) if log_path is None else log_path
         self.timeout_s = timeout_s
         self.keep_home = keep_home
+        self.orphan_ttl_s = _configured_ttl(self.env, orphan_ttl_s)
         self._homes = {}
         self._sessions = {}
+        self._owned_locks = {}
         self.last_measurement = None
 
     def capabilities(self):
@@ -120,11 +172,19 @@ class CloudRuntime:
                           session=None, prompt=spec['prompt'])
 
     def send(self, session_id, prompt):
-        """Turno seguinte. O `session_id` do JSON do `open` vai em `--resume`."""
+        """Turno seguinte. O `session_id` do JSON do `open` vai em `--resume`.
+
+        O diretório em `.config/cursor/chats` é conferido de novo com o lock já
+        seguro, antes de subir o agent. Sem o diretório, o id sai do
+        `persona.json`. Sem leitura, o id fica e o turno é recusado.
+        """
         self._require_turn('send')
         if not isinstance(session_id, str) or not session_id:
             raise CloudTurnError('cloud: send precisa do session_id devolvido pelo open.')
         meta = self._meta_for(session_id)
+        label = _safe_name(meta.get('persona'))
+        home = self._homes.get(label) or self._home_for(meta['persona'])
+        self._require_live_chat(home, session_id)
         return self._turn(capability='send', persona=meta['persona'], model=meta['model'],
                           workspace=meta['workspace'], mode=meta.get('mode') or 'agent',
                           session=session_id, prompt=prompt)
@@ -139,20 +199,90 @@ class CloudRuntime:
         self._store_meta(meta)
         return meta
 
-    def close(self):
-        """Apaga o home da persona. Com `keep_home`, tira chat e credencial e deixa o `persona.json`."""
-        homes = [self._persona_path(_safe_name(label)) for label in list(self._homes)]
+    def close(self, final=False):
+        """Apaga o home da persona. Com `keep_home`, o que resta é a lista do turno.
+
+        `final` deixa só o `persona.json`. A chave num arquivo de estado da CLI recusa
+        o turno mesmo depois que o arquivo sai. Um home que não dá para resolver não
+        impede a limpeza dos outros; as causas saem numa linha só, separadas por `; `.
+        A órfã expirada sai aqui também. Sobra nela não recusa este home.
+        """
         key = self._key()
-        for home in homes:
-            if not os.path.isdir(home) or os.path.islink(home):
-                continue
-            if key:
-                self._scrub_persona(home, key, refuse_protected=False)
-            _drop_persona_credentials(home)
-            if not self.keep_home:
-                shutil.rmtree(home)
-        self._homes.clear()
-        self._sessions.clear()
+        labels = list(self._homes)
+        leftover = False
+        stuck = False
+        outside = False
+        problems = []
+        warned = [False, False]
+        keep_caches = bool(self.keep_home and not final)
+        try:
+            _drop_orphan_chat_stores(self, None, key, warned)
+            homes = []
+            for label in labels:
+                try:
+                    homes.append(self._persona_path(_safe_name(label)))
+                except CloudTurnError as exc:
+                    problems.append(_redact(str(exc), key))
+            for home in homes:
+                if not os.path.isdir(home) or os.path.islink(home):
+                    continue
+                try:
+                    self._acquire_home_lock(home)
+                    keep = None if final or not self.keep_home else self._kept_session(home)
+                    if _cli_state_holds_key(home, key):
+                        leftover = True
+                    if _chat_tree_holds_key(home, key):
+                        _warn_chat_key(warned)
+                    if _transcript_holds_key(home, key):
+                        _warn_transcript(warned)
+                    if key:
+                        self._scrub_persona(home, key, refuse_protected=False)
+                    _drop_persona_credentials(home, keep_session=keep, key=key, warned=warned)
+                    _retain_home(home, keep, keep_caches=keep_caches, ignore_lock=False,
+                                 key=key, warned=warned)
+                    if not self.keep_home:
+                        try:
+                            shutil.rmtree(home)
+                        except OSError:
+                            if _credential_refused(home, key, keep_session=None):
+                                leftover = True
+                            else:
+                                stuck = True
+                            if _outside_allowlist(home, None, keep_caches=False, ignore_lock=False):
+                                outside = True
+                    else:
+                        if _credential_refused(home, key, keep_session=keep):
+                            leftover = True
+                        if _outside_allowlist(home, None if final else keep,
+                                              keep_caches=keep_caches, ignore_lock=False):
+                            outside = True
+                    self._release_home_lock(home)
+                except CloudTurnError as exc:
+                    problems.append(_redact(str(exc), key))
+        finally:
+            self._release_all_locks()
+            self._homes.clear()
+            self._sessions.clear()
+        messages = []
+        if leftover:
+            messages.append(LEFTOVER_CREDENTIAL)
+        if outside:
+            messages.append(OUTSIDE_ALLOWLIST)
+        if stuck:
+            messages.append(
+                'cloud: o home da persona não foi apagado. O turno foi recusado.')
+        messages.extend(problems)
+        if messages:
+            raise CloudTurnError('; '.join(messages)) from None
+
+    def _kept_session(self, home):
+        home_real = os.path.realpath(home)
+        for session_id, meta in self._sessions.items():
+            persona = _safe_name(str(meta.get('persona') or ''))
+            remembered = self._homes.get(persona)
+            if remembered and os.path.realpath(remembered) == home_real and isinstance(session_id, str):
+                return session_id
+        return _persona_session(home)
 
     def _require_turn(self, capability):
         try:
@@ -286,9 +416,34 @@ class CloudRuntime:
         binary = self._binary()
         home = self._home_for(persona)
         self._share_caches(home)
+        owned_before = os.path.normpath(home) in self._owned_locks
+        self._acquire_home_lock(home)
+        try:
+            return self._finish_turn(
+                capability, persona, model, workspace, mode, session, prompt, key, binary, home)
+        finally:
+            if not owned_before:
+                self._release_home_lock(home)
+
+    def _finish_turn(self, capability, persona, model, workspace, mode, session, prompt, key, binary, home):
+        warned = [False, False]
+        state_holds_key = _cli_state_holds_key(home, key)
+        if session is None:
+            _drop_orphan_chat_stores(self, home, key, warned)
+        if _chat_tree_holds_key(home, key):
+            _warn_chat_key(warned)
+        if _transcript_holds_key(home, key):
+            _warn_transcript(warned)
         self._scrub_persona(home, key, refuse_protected=True)
+        _drop_persona_credentials(home, keep_session=session, key=key, warned=warned)
+        _retain_home(home, session, keep_caches=True, ignore_lock=True, key=key, warned=warned)
+        if state_holds_key:
+            raise CloudTurnError(LEFTOVER_CREDENTIAL) from None
+        _refuse_home(home, key, session, keep_caches=True, ignore_lock=True)
         before = _snapshot(workspace)
         cache_before = _snapshot(self._shared_cache())
+        if session is not None:
+            self._require_live_chat(home, session)
         argv = self._argv(binary, model, workspace, mode, session, prompt)
         env = self._child_env(key, home)
         started = time.monotonic()
@@ -298,7 +453,7 @@ class CloudRuntime:
         try:
             proc = subprocess.Popen(
                 argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                env=env, text=True, start_new_session=True)
+                env=env, text=True, encoding='utf-8', errors='replace', start_new_session=True)
             try:
                 stdout, stderr = proc.communicate(timeout=self.timeout_s)
                 returncode = proc.returncode
@@ -315,10 +470,13 @@ class CloudRuntime:
         finally:
             _reap(proc)
             _close_pipes(proc)
+            if _chat_tree_holds_key(home, key):
+                _warn_chat_key(warned)
             self._scrub_persona(home, key, refuse_protected=False)
             self._scrub_workspace(workspace, key, before)
             self._scrub_owned(self._shared_cache(), key, cache_before)
             self._relocate_caches(home)
+            _tighten(home)
         elapsed_ms = int((time.monotonic() - started) * 1000)
         payload = _parse_payload(stdout)
         usage = payload.get('usage') if isinstance(payload, dict) else None
@@ -350,6 +508,7 @@ class CloudRuntime:
             'mode': mode or 'agent', 'session_id': session_id,
         }
         self._store_meta(meta, home)
+        _tighten(home)
         return Turn(session_id, result, duration, tokens_of(usage), measurement)
 
     def _record(self, capability, persona, model, session_id, duration_ms, usage, is_error, key):
@@ -375,6 +534,43 @@ class CloudRuntime:
             with path.open('a', encoding='utf-8') as handle:
                 handle.write(json.dumps(line, ensure_ascii=False) + '\n')
         return line
+
+    def _acquire_home_lock(self, home):
+        """Segura o flock. Outra instância deste processo não segue sem ele.
+
+        Voltar aqui deixaria esta chamada limpar o home que a outra ainda usa.
+        Esperar no mesmo processo não solta: quem tem o lock só libera no close.
+        """
+        if fcntl is None:
+            raise CloudTurnError(LOCK_UNAVAILABLE) from None
+        key = os.path.normpath(home)
+        if key in self._owned_locks:
+            return
+        if key in _PROCESS_LOCKS:
+            raise CloudTurnError(LOCK_IN_USE) from None
+        fd = _open_lock_fd(_lock_path(home))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            os.close(fd)
+            raise CloudTurnError(LOCK_IN_USE) from None
+        _PROCESS_LOCKS[key] = fd
+        self._owned_locks[key] = fd
+
+    def _release_home_lock(self, home):
+        if not home:
+            return
+        key = os.path.normpath(home)
+        fd = self._owned_locks.pop(key, None)
+        if fd is None:
+            return
+        if _PROCESS_LOCKS.get(key) is fd:
+            _PROCESS_LOCKS.pop(key, None)
+        _release_fd(fd)
+
+    def _release_all_locks(self):
+        for home in list(self._owned_locks):
+            self._release_home_lock(home)
 
     def _meta_for(self, session_id):
         remembered = self._sessions.get(session_id)
@@ -417,6 +613,29 @@ class CloudRuntime:
         Path(path).write_text(json.dumps(clean, ensure_ascii=False), encoding='utf-8')
         os.chmod(path, 0o600)
 
+    def _require_live_chat(self, home, session_id):
+        """Ausente, o id sai. Ilegível, o id fica e o turno para."""
+        if _chat_store_exists(home, session_id):
+            return
+        self._forget_session(home, session_id)
+        raise CloudTurnError(SESSION_EXPIRED) from None
+
+    def _forget_session(self, home, session_id):
+        """Tira o id ativo. Os outros campos do `persona.json` ficam."""
+        self._sessions.pop(session_id, None)
+        path = os.path.join(home, META_NAME)
+        if os.path.islink(path) or not os.path.isfile(path):
+            return
+        try:
+            meta = json.loads(Path(path).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return
+        if not isinstance(meta, dict) or meta.get('session_id') != session_id:
+            return
+        meta.pop('session_id', None)
+        Path(path).write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
+        os.chmod(path, 0o600)
+
     def _protected(self, path, workspace):
         parent = _real(self._parent_home())
         target = _real(path)
@@ -431,7 +650,8 @@ class CloudRuntime:
     def _scrub_persona(self, home, key, refuse_protected):
         if not key or not home:
             return
-        _scrub_tree(home, key, self, workspace=None, refuse_protected=refuse_protected, touched=None)
+        _scrub_tree(home, key, self, workspace=None, refuse_protected=refuse_protected,
+                    touched=None)
 
     def _scrub_workspace(self, workspace, key, before):
         if not key or not workspace:
@@ -595,7 +815,7 @@ def _scrub_link(path, key, runtime, workspace, refuse_protected):
     _remove(path)
 
 
-def _contains_key(path, key):
+def _contains_key(path, key, unreadable=False):
     if not _regular(path) or not key:
         return False
     needle = key.encode('utf-8')
@@ -611,7 +831,7 @@ def _contains_key(path, key):
                     return True
                 overlap = window[1 - len(needle):] if len(needle) > 1 else b''
     except OSError:
-        return False
+        return unreadable
 
 
 def _remove(path):
@@ -621,13 +841,209 @@ def _remove(path):
         pass
 
 
-def _drop_persona_credentials(home):
-    """O close tira o chat local e qualquer auth.json. Link não é seguido."""
+def _config_chats(home):
+    return os.path.join(home, '.config', 'cursor', 'chats')
+
+
+def _is_real_dir(path):
+    """Diretório real, sem seguir link.
+
+    ENOENT, ENOTDIR e ELOOP contam como ausência. Outro erro de leitura recusa.
+    """
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return False
+        raise CloudTurnError(CHAT_UNREADABLE) from None
+    return stat.S_ISDIR(info.st_mode)
+
+
+def _chat_store_exists(home, session_id):
+    """O store ativo é `.config/cursor/chats/<bucket>/<session_id>`, sem seguir link.
+
+    Diretório ausente devolve falso. Falha de leitura sobe `CloudTurnError`.
+    """
+    if not isinstance(session_id, str) or session_id in ('', '.', '..'):
+        return False
+    if os.sep in session_id or (os.altsep and os.altsep in session_id):
+        return False
+    root = _config_chats(home)
+    if not _is_real_dir(root):
+        return False
+    try:
+        names = os.listdir(root)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise CloudTurnError(CHAT_UNREADABLE) from None
+    for name in names:
+        bucket = os.path.join(root, name)
+        if _is_real_dir(bucket) and _is_real_dir(os.path.join(bucket, session_id)):
+            return True
+    return False
+
+
+def _warn_chat_key(warned):
+    if warned[0]:
+        return
+    warned[0] = True
+    print(CHAT_KEY_WARNING, file=sys.stderr)
+
+
+def _remove_tree(path):
+    if not os.path.lexists(path):
+        return
+    if os.path.islink(path) or not os.path.isdir(path):
+        _remove(path)
+        return
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _bytes_hold_key(path, key):
+    if not key or not path or not os.path.lexists(path) or os.path.islink(path):
+        return False
+    if os.path.isdir(path):
+        try:
+            names = os.listdir(path)
+        except OSError:
+            return False
+        return any(_bytes_hold_key(os.path.join(path, name), key) for name in names)
+    return _contains_key(path, key)
+
+
+def _chat_tree_holds_key(home, key):
+    return _bytes_hold_key(_config_chats(home), key) or _bytes_hold_key(
+        os.path.join(home, '.cursor', 'chats'), key)
+
+
+def _dir_keeps_session(path, keep_session):
+    if os.path.basename(path) == keep_session:
+        return True
+    if os.path.islink(path) or not os.path.isdir(path):
+        return False
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return False
+    for name in names:
+        child = os.path.join(path, name)
+        if os.path.isdir(child) and not os.path.islink(child) and _dir_keeps_session(child, keep_session):
+            return True
+    return False
+
+
+def _prune_chats(directory, keep_session, key, warned):
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(directory, name)
+        if os.path.isdir(path) and not os.path.islink(path) and (
+                name == keep_session or _dir_keeps_session(path, keep_session)):
+            if name == keep_session:
+                if _bytes_hold_key(path, key):
+                    _warn_chat_key(warned)
+                    _remove_tree(path)
+            else:
+                _prune_chats(path, keep_session, key, warned)
+            continue
+        if _bytes_hold_key(path, key):
+            _warn_chat_key(warned)
+        _remove_tree(path)
+
+
+def _remove_empty_dirs(root):
+    if os.path.islink(root) or not os.path.isdir(root):
+        return
+    for dirpath, _dirnames, _filenames in os.walk(root, topdown=False):
+        if dirpath == root:
+            continue
+        try:
+            if not os.listdir(dirpath):
+                os.rmdir(dirpath)
+        except OSError:
+            pass
+    try:
+        if os.path.isdir(root) and not os.listdir(root):
+            os.rmdir(root)
+    except OSError:
+        pass
+
+
+def _drop_config_chats(home, keep_session, key, warned):
+    root = _config_chats(home)
+    if not os.path.lexists(root):
+        return
+    if keep_session is None or os.path.islink(root) or not os.path.isdir(root):
+        if _bytes_hold_key(root, key):
+            _warn_chat_key(warned)
+        _remove_tree(root)
+        return
+    _prune_chats(root, keep_session, key, warned)
+    _remove_empty_dirs(root)
+
+
+def _persona_session(home):
+    path = os.path.join(home, META_NAME)
+    if os.path.islink(path) or not os.path.isfile(path):
+        return None
+    try:
+        meta = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    session_id = meta.get('session_id') if isinstance(meta, dict) else None
+    if isinstance(session_id, str) and session_id:
+        return session_id
+    return None
+
+
+def _drop_orphan_chat_stores(runtime, current_home, key, warned):
+    root = os.path.join(runtime._parent_home(), *HOME_PARTS)
+    if os.path.islink(root) or not os.path.isdir(root):
+        return
+    owned = set()
+    for path in runtime._homes.values():
+        try:
+            owned.add(os.path.realpath(path))
+        except OSError:
+            continue
+    if current_home:
+        try:
+            owned.add(os.path.realpath(current_home))
+        except OSError:
+            pass
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for name in names:
+        home = os.path.join(root, name)
+        if os.path.islink(home) or not os.path.isdir(home):
+            continue
+        try:
+            if os.path.realpath(home) in owned:
+                continue
+        except OSError:
+            continue
+        fd = _try_orphan_lock(home)
+        if fd is None:
+            continue
+        try:
+            session_id = _orphan_session(runtime, home)
+            _retain_home(home, session_id, keep_caches=True, ignore_lock=False, key=key, warned=warned)
+            _warn_orphan_leftover(home, key, session_id)
+        finally:
+            _release_fd(fd)
+
+
+def _drop_auth_and_cursor_chats(home):
     chats = os.path.join(home, '.cursor', 'chats')
-    if os.path.islink(chats):
+    if os.path.islink(chats) or _regular(chats):
         _remove(chats)
     elif os.path.isdir(chats):
-        shutil.rmtree(chats)
+        shutil.rmtree(chats, ignore_errors=True)
     for dirpath, dirnames, filenames in os.walk(home):
         dirnames[:] = [name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))]
         for name in filenames:
@@ -636,6 +1052,540 @@ def _drop_persona_credentials(home):
             path = os.path.join(dirpath, name)
             if os.path.islink(path) or _regular(path):
                 _remove(path)
+
+
+def _drop_persona_credentials(home, keep_session=None, key='', warned=None):
+    """Tira chat que não é o da sessão ativa, e qualquer auth.json. Link não é seguido."""
+    if warned is None:
+        warned = [False, False]
+    _drop_auth_and_cursor_chats(home)
+    _drop_config_chats(home, keep_session, key, warned)
+
+
+def _refuse_remaining_credentials(home, key, keep_session=None):
+    """Recusa o turno se chat, auth.json ou a chave continuarem no home."""
+    if _credentials_remain(home, key, keep_session=keep_session):
+        raise CloudTurnError(LEFTOVER_CREDENTIAL) from None
+
+
+def _credential_refused(home, key, keep_session=None):
+    try:
+        _refuse_remaining_credentials(home, key, keep_session=keep_session)
+    except CloudTurnError:
+        return True
+    return False
+
+
+def _config_chats_remain(home, key, keep_session):
+    root = _config_chats(home)
+    if not os.path.lexists(root):
+        return False
+    if keep_session is None or os.path.islink(root) or not os.path.isdir(root):
+        return True
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return True
+    for name in names:
+        path = os.path.join(root, name)
+        if _config_entry_remains(path, key, keep_session, inside=False):
+            return True
+    return False
+
+
+def _config_entry_remains(path, key, keep_session, inside):
+    name = os.path.basename(path)
+    if os.path.islink(path):
+        return _path_holds_key(path, key) or not inside
+    if os.path.isdir(path):
+        here = inside or name == keep_session
+        if not here and not _dir_keeps_session(path, keep_session):
+            return True
+        try:
+            names = os.listdir(path)
+        except OSError:
+            return True
+        for child in names:
+            if _config_entry_remains(os.path.join(path, child), key, keep_session, inside=here):
+                return True
+        return False
+    if not inside or _path_holds_key(path, key):
+        return True
+    return False
+
+
+def _credentials_remain(home, key, keep_session=None):
+    if not home or os.path.islink(home) or not os.path.isdir(home):
+        return False
+    if os.path.lexists(os.path.join(home, '.cursor', 'chats')):
+        return True
+    if _config_chats_remain(home, key, keep_session):
+        return True
+    blocked = False
+
+    def onerror(_err):
+        nonlocal blocked
+        blocked = True
+
+    for dirpath, dirnames, filenames in os.walk(home, onerror=onerror):
+        dirnames[:] = [name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))]
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if name == 'auth.json' or _path_holds_key(path, key):
+                return True
+    return blocked
+
+
+def _configured_ttl(env, explicit):
+    if explicit is None:
+        raw = env.get('BRZA_CLOUD_ORPHAN_TTL') if env else None
+        if raw is None or str(raw).strip() == '':
+            return ORPHAN_TTL_S
+        try:
+            explicit = int(str(raw).strip())
+        except ValueError:
+            raise CloudTurnError(ORPHAN_TTL_ERROR) from None
+    if isinstance(explicit, bool) or not isinstance(explicit, int):
+        raise CloudTurnError(ORPHAN_TTL_ERROR) from None
+    if explicit < ORPHAN_TTL_MIN_S or explicit > ORPHAN_TTL_MAX_S:
+        raise CloudTurnError(ORPHAN_TTL_ERROR) from None
+    return explicit
+
+
+def _warn_transcript(warned):
+    if warned[1]:
+        return
+    warned[1] = True
+    print(TRANSCRIPT_KEY_WARNING, file=sys.stderr)
+
+
+def _rel_parts(home, path):
+    try:
+        rel = os.path.relpath(path, home)
+    except ValueError:
+        return None
+    if rel == os.curdir:
+        return []
+    if rel.startswith('..') or os.path.isabs(rel):
+        return None
+    return rel.split(os.sep)
+
+
+def _session_dir_index(parts, session_id):
+    if not session_id or not parts:
+        return None
+    if (len(parts) >= 4 and parts[0] == '.config' and parts[1] == 'cursor'
+            and parts[2] == 'chats' and session_id in parts[3:]):
+        return 3 + parts[3:].index(session_id)
+    if parts[0] != '.cursor' or 'agent-transcripts' not in parts:
+        return None
+    marker = parts.index('agent-transcripts')
+    if 'projects' not in parts[:marker]:
+        return None
+    if marker + 1 < len(parts) and parts[marker + 1] == session_id:
+        return marker + 1
+    return None
+
+
+def _file_in_active_session(parts, session_id):
+    index = _session_dir_index(parts, session_id)
+    return index is not None and index < len(parts) - 1
+
+
+def _is_transcript(parts):
+    return bool(parts) and parts[0] == '.cursor' and 'agent-transcripts' in parts
+
+
+def _transcript_holds_key(home, key):
+    if not key or not home:
+        return False
+    root = os.path.join(home, '.cursor', 'projects')
+    if os.path.islink(root) or not os.path.isdir(root):
+        return False
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))]
+        if 'agent-transcripts' not in dirpath.split(os.sep):
+            continue
+        for name in filenames:
+            if _contains_key(os.path.join(dirpath, name), key):
+                return True
+    return False
+
+
+def _is_cache_symlink(home, path, keep_caches):
+    if not keep_caches or not os.path.islink(path):
+        return False
+    parts = _rel_parts(home, path)
+    if not parts:
+        return False
+    return os.path.join(*parts) in CACHE_DIRS
+
+
+def _can_read(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    os.close(fd)
+    return True
+
+
+def _leaf_allowed(home, path, session_id, keep_caches, ignore_lock):
+    if os.path.islink(path):
+        return _is_cache_symlink(home, path, keep_caches)
+    parts = _rel_parts(home, path)
+    if not parts:
+        return False
+    if parts == [META_NAME] and _regular(path):
+        return True
+    if ignore_lock and parts == [LOCK_NAME] and _regular(path):
+        return True
+    return _file_in_active_session(parts, session_id) and _regular(path)
+
+
+def _transcript_has_key(path, parts, key):
+    return bool(key) and not os.path.islink(path) and _is_transcript(parts) and _contains_key(path, key)
+
+
+def _drop_unless_allowed(home, path, session_id, keep_caches, ignore_lock, key, warned):
+    parts = _rel_parts(home, path) or []
+    keyed = _transcript_has_key(path, parts, key)
+    if _leaf_allowed(home, path, session_id, keep_caches, ignore_lock) and not keyed:
+        return
+    if keyed:
+        _warn_transcript(warned)
+    if not os.path.islink(path) and _regular(path) and not _can_read(path):
+        return
+    _remove_tree(path)
+
+
+def _tree_keeps_anything(home, directory, session_id, keep_caches, ignore_lock):
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return True
+    for name in names:
+        path = os.path.join(directory, name)
+        if os.path.islink(path) or not os.path.isdir(path):
+            if _leaf_allowed(home, path, session_id, keep_caches, ignore_lock):
+                return True
+            if not os.path.islink(path) and _regular(path) and not _can_read(path):
+                return True
+            continue
+        if _tree_keeps_anything(home, path, session_id, keep_caches, ignore_lock):
+            return True
+    return False
+
+
+def _retain_home(home, session_id, keep_caches, ignore_lock, key, warned):
+    """Deixa só o persona.json, os symlinks de cache e a sessão ativa. O resto sai."""
+    if not home or os.path.islink(home) or not os.path.isdir(home):
+        return
+    home_norm = os.path.normpath(home)
+    for dirpath, dirnames, filenames in os.walk(home, topdown=False, followlinks=False):
+        paths = [os.path.join(dirpath, name) for name in filenames]
+        for name in dirnames:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path):
+                paths.append(path)
+        for path in paths:
+            _drop_unless_allowed(home, path, session_id, keep_caches, ignore_lock, key, warned)
+        if os.path.normpath(dirpath) == home_norm or os.path.islink(dirpath):
+            continue
+        if _tree_keeps_anything(home, dirpath, session_id, keep_caches, ignore_lock):
+            continue
+        _remove_tree(dirpath)
+
+
+def _mark_prefixes(prefixes, home, path):
+    home_norm = os.path.normpath(home)
+    current = os.path.normpath(os.path.dirname(path))
+    while current == home_norm or current.startswith(home_norm + os.sep):
+        prefixes.add(current)
+        if current == home_norm:
+            break
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+
+
+def _outside_allowlist(home, session_id, keep_caches, ignore_lock):
+    """Fecha: arquivo, link ou diretório fora da lista recusa, inclusive store de versão nova."""
+    if not home or os.path.islink(home) or not os.path.isdir(home):
+        return False
+    blocked = False
+    prefixes = set()
+    directories = []
+
+    def onerror(_err):
+        nonlocal blocked
+        blocked = True
+
+    for dirpath, dirnames, filenames in os.walk(home, onerror=onerror, followlinks=False):
+        directories.append(dirpath)
+        links = []
+        kept = []
+        for name in dirnames:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path):
+                links.append(path)
+            else:
+                kept.append(name)
+        dirnames[:] = kept
+        for path in links + [os.path.join(dirpath, name) for name in filenames]:
+            if not _leaf_allowed(home, path, session_id, keep_caches, ignore_lock):
+                return True
+            _mark_prefixes(prefixes, home, path)
+    if blocked:
+        return True
+    home_norm = os.path.normpath(home)
+    for directory in directories:
+        norm = os.path.normpath(directory)
+        if norm == home_norm:
+            continue
+        parts = _rel_parts(home, directory) or []
+        if _session_dir_index(parts, session_id) is not None:
+            continue
+        if norm not in prefixes:
+            return True
+    return False
+
+
+def _refuse_home(home, key, session_id, keep_caches, ignore_lock):
+    messages = []
+    if _credentials_remain(home, key, keep_session=session_id):
+        messages.append(LEFTOVER_CREDENTIAL)
+    if _outside_allowlist(home, session_id, keep_caches, ignore_lock):
+        messages.append(OUTSIDE_ALLOWLIST)
+    if messages:
+        raise CloudTurnError('; '.join(messages)) from None
+
+
+def _lock_path(home):
+    """O flock fica fora do home. A limpeza do home não alcança este arquivo."""
+    home = os.path.normpath(home)
+    parent = os.path.dirname(os.path.dirname(home))
+    return os.path.join(parent, LOCK_DIR, os.path.basename(home))
+
+
+def _refuse_loose_lock_dir(directory):
+    if os.path.islink(directory) or not os.path.isdir(directory):
+        raise CloudTurnError(LOCK_DIR_REFUSED) from None
+    try:
+        mode = os.lstat(directory).st_mode
+    except OSError:
+        raise CloudTurnError(LOCK_DIR_REFUSED) from None
+    if not stat.S_ISDIR(mode) or (mode & 0o077):
+        raise CloudTurnError(LOCK_DIR_REFUSED) from None
+
+
+def _require_lock_dir(directory):
+    """Cria `cloud-runtime-locks` em 0700. Symlink ou modo frouxo recusa."""
+    if os.path.lexists(directory):
+        _refuse_loose_lock_dir(directory)
+        return
+    try:
+        os.mkdir(directory, 0o700)
+    except FileExistsError:
+        _refuse_loose_lock_dir(directory)
+        return
+    except OSError:
+        raise CloudTurnError(LOCK_DIR_REFUSED) from None
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        raise CloudTurnError(LOCK_DIR_REFUSED) from None
+    _refuse_loose_lock_dir(directory)
+
+
+def _open_lock_fd(path):
+    """Abre o arquivo de lock sem seguir symlink, a partir do diretório já conferido."""
+    directory = os.path.dirname(path)
+    _require_lock_dir(directory)
+    dir_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    file_flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        dirfd = os.open(directory, dir_flags)
+    except OSError:
+        raise CloudTurnError(LOCK_DIR_REFUSED) from None
+    try:
+        info = os.fstat(dirfd)
+        if not stat.S_ISDIR(info.st_mode) or (info.st_mode & 0o077):
+            raise CloudTurnError(LOCK_DIR_REFUSED) from None
+        return os.open(os.path.basename(path), file_flags, 0o600, dir_fd=dirfd)
+    except CloudTurnError:
+        raise
+    except OSError:
+        raise CloudTurnError(LOCK_IN_USE) from None
+    finally:
+        os.close(dirfd)
+
+
+def _try_orphan_lock(home):
+    """`LOCK_EX|LOCK_NB`. None deixa o home intocado, inclusive o `_retain_home`."""
+    if fcntl is None:
+        return None
+    try:
+        fd = _open_lock_fd(_lock_path(home))
+    except CloudTurnError as exc:
+        if exc.args and exc.args[0] == LOCK_DIR_REFUSED:
+            raise
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _release_fd(fd):
+    if fd is None:
+        return
+    if fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+    os.close(fd)
+
+
+def _warn_orphan_leftover(home, key, session_id):
+    dirty = _credentials_remain(home, key, keep_session=session_id) or _outside_allowlist(
+        home, session_id, keep_caches=True, ignore_lock=False)
+    if dirty:
+        print(ORPHAN_LEFTOVER_WARNING, file=sys.stderr)
+
+
+def _store_mtime(home, session_id):
+    newest = None
+    for dirpath, dirnames, filenames in os.walk(home, followlinks=False):
+        dirnames[:] = [name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))]
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path):
+                continue
+            parts = _rel_parts(home, path)
+            if not parts or not _file_in_active_session(parts, session_id):
+                continue
+            try:
+                mtime = os.lstat(path).st_mtime
+            except OSError:
+                continue
+            if newest is None or mtime > newest:
+                newest = mtime
+    return newest
+
+
+def _store_is_fresh(home, session_id, ttl_s):
+    mtime = _store_mtime(home, session_id)
+    if mtime is None:
+        return False
+    now = time.time()
+    if mtime > now:
+        return False
+    return (now - mtime) < ttl_s
+
+
+def _orphan_session(runtime, home):
+    """A sessão que fica. Quem chama já tem o `LOCK_EX` deste home."""
+    session_id = _persona_session(home)
+    if not session_id:
+        return None
+    if _store_is_fresh(home, session_id, runtime.orphan_ttl_s):
+        return session_id
+    return None
+
+
+def _tighten(home):
+    if not home or os.path.islink(home) or not os.path.isdir(home):
+        return
+    try:
+        os.chmod(home, 0o700)
+    except OSError:
+        pass
+    for dirpath, dirnames, filenames in os.walk(home, followlinks=False):
+        kept = []
+        for name in dirnames:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path):
+                continue
+            kept.append(name)
+            try:
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
+        dirnames[:] = kept
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path) or not _regular(path):
+                continue
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+
+
+def _path_holds_key(path, key):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return True
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            target = os.path.realpath(path)
+        except OSError:
+            return True
+        return _contains_key(target, key, unreadable=True)
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    return _contains_key(path, key, unreadable=True)
+
+
+def _is_cli_state(path, home):
+    """`session-state` e o resto do estado da CLI no home. `auth.json` sai pelo nome."""
+    name = os.path.basename(path)
+    if name == 'auth.json':
+        return False
+    if name in CLI_STATE_NAMES:
+        return True
+    parent = os.path.dirname(path)
+    return os.path.basename(parent) == 'cursor' and os.path.basename(os.path.dirname(parent)) == '.config'
+
+
+def _is_cli_state_dir(path, home):
+    try:
+        relative = os.path.relpath(path, home)
+    except ValueError:
+        return False
+    parts = [part for part in relative.split(os.sep) if part not in ('', os.curdir)]
+    if not parts:
+        return False
+    if parts[0] == '.cursor':
+        return True
+    return len(parts) >= 2 and parts[0] == '.config' and parts[1] == 'cursor'
+
+
+def _cli_state_holds_key(home, key):
+    """A chave no conteúdo do estado da CLI, ou leitura que falha, conta como presença."""
+    if not home or os.path.islink(home) or not os.path.isdir(home):
+        return False
+    blocked = False
+
+    def onerror(err):
+        nonlocal blocked
+        filename = getattr(err, 'filename', None)
+        if filename and _is_cli_state_dir(filename, home):
+            blocked = True
+
+    for dirpath, dirnames, filenames in os.walk(home, onerror=onerror):
+        dirnames[:] = [name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))]
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if _is_cli_state(path, home) and _path_holds_key(path, key):
+                return True
+    return blocked
 
 
 def _parse_payload(stdout):
@@ -699,6 +1649,24 @@ def _print_turn(turn):
     }, ensure_ascii=False))
 
 
+def _close_from_disk(final):
+    """Fecha as personas que já estão no disco. Sem --final, fica a lista do turno."""
+    runtime = CloudRuntime(keep_home=True)
+    for home in runtime._known_homes():
+        label = os.path.basename(home)
+        runtime._homes[label] = home
+        session_id = _persona_session(home)
+        if session_id:
+            runtime._sessions[session_id] = {'session_id': session_id, 'persona': label}
+    try:
+        runtime.close(final=final)
+    except CloudTurnError as exc:
+        code = getattr(exc, 'returncode', 1)
+        print(f'rc={code} {exc}', file=sys.stderr)
+        return code
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='cloud_runtime')
     sub = parser.add_subparsers(dest='command', required=True)
@@ -722,24 +1690,41 @@ def main(argv=None):
     send_cmd.add_argument('--log')
     send_cmd.add_argument('--keep-home', action='store_true',
                           help='aceito; o send da CLI conserva o home da persona')
+    close_cmd = sub.add_parser('close')
+    close_cmd.add_argument('--final', action='store_true',
+                           help='deixa só o persona.json')
     args = parser.parse_args(argv)
-    runtime = CloudRuntime(timeout_s=args.timeout, log_path=args.log, keep_home=True)
     try:
-        if args.command == 'open':
-            turn = runtime.open({
-                'persona': args.persona, 'model': args.model, 'workspace': args.workspace,
-                'mode': args.mode, 'prompt': args.prompt,
-            })
-        else:
-            if args.model or args.mode:
-                runtime.override_meta(args.session, model=args.model, mode=args.mode)
-            turn = runtime.send(args.session, args.prompt)
-    except (CloudTurnError, BrzaError) as exc:
-        code = getattr(exc, 'returncode', 1)
-        print(f'rc={code} {exc}', file=sys.stderr)
-        return code
+        if args.command == 'close':
+            return _close_from_disk(final=args.final)
+        runtime = CloudRuntime(timeout_s=args.timeout, log_path=args.log, keep_home=True)
+    except CloudTurnError as exc:
+        print(f'rc=1 {exc}', file=sys.stderr)
+        return 1
+    turn = None
+    error = None
+    try:
+        try:
+            if args.command == 'open':
+                turn = runtime.open({
+                    'persona': args.persona, 'model': args.model, 'workspace': args.workspace,
+                    'mode': args.mode, 'prompt': args.prompt,
+                })
+            else:
+                if args.model or args.mode:
+                    runtime.override_meta(args.session, model=args.model, mode=args.mode)
+                turn = runtime.send(args.session, args.prompt)
+        except (CloudTurnError, BrzaError) as exc:
+            error = exc
     finally:
-        runtime.close()
+        try:
+            runtime.close()
+        except CloudTurnError as exc:
+            error = exc
+    if error is not None:
+        code = getattr(error, 'returncode', 1)
+        print(f'rc={code} {error}', file=sys.stderr)
+        return code
     _print_turn(turn)
     return 0
 

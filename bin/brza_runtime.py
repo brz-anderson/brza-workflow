@@ -76,7 +76,11 @@ def runtime_file() -> Path:
 
 def brza(*args):
     """Roda o CLI com `--json` e devolve o `result`; erro vira BrzaError."""
-    r = subprocess.run([cli_command(), *args, '--json'], capture_output=True, text=True)
+    try:
+        r = subprocess.run([cli_command(), *args, '--json'], capture_output=True, text=True,
+                           encoding='utf-8')
+    except UnicodeError as error:
+        raise BrzaError(f'brza {" ".join(args)} falhou: {error}') from None
     try:
         out = json.loads(r.stdout)
     except json.JSONDecodeError:
@@ -92,7 +96,7 @@ def rpc(method, params=None, timeout: float = 10.0):
     O `agentSession.send` leva o chat do agente que chama (o ORCA_AGENT_SESSION_ID): é o que o faz chegar ao chat de
     destino como tarefa do coordenador, e não como a mensagem da pessoa."""
     try:
-        meta = json.loads(runtime_file().read_text())
+        meta = json.loads(runtime_file().read_text(encoding='utf-8'))
         endpoint = next(t['endpoint'] for t in meta['transports'] if t['kind'] == 'unix')
     except (OSError, ValueError, KeyError, StopIteration) as e:
         raise BrzaError(f'não li o runtime em {runtime_file()} ({e})') from None
@@ -104,7 +108,7 @@ def rpc(method, params=None, timeout: float = 10.0):
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(timeout)
             s.connect(endpoint)
-            s.sendall((json.dumps(request) + '\n').encode())
+            s.sendall((json.dumps(request) + '\n').encode('utf-8'))
             buffer = b''
             while b'\n' not in buffer:
                 chunk = s.recv(65536)
