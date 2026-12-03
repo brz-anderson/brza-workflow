@@ -315,7 +315,7 @@ class LocalScriptTest(InstallCase):
         make_exec(self.script, f'#!{sys.executable}\n{LOCAL_HEADER}print(runtime.__file__)\n')
 
     def run_script(self, env: dict):
-        base = {'HOME': str(self.base), 'BRZA_REGISTRY': '/nonexistent/x.toml', 'PATH': f'{self.bin}:/usr/bin:/bin',
+        base = {'HOME': str(self.base), 'USERPROFILE': str(self.base), 'BRZA_REGISTRY': '/nonexistent/x.toml', 'PATH': f'{self.bin}:/usr/bin:/bin',
                 'PYTHONDONTWRITEBYTECODE': '1'}
         return subprocess.run([str(self.script)], capture_output=True, text=True, cwd=str(self.base),
                               env={**base, **env})
@@ -341,7 +341,8 @@ class ProcessTest(unittest.TestCase):
         self.home = Path(temp.name).resolve()
         self.env = {**{k: v for k, v in os.environ.items() if k not in ('BRZA_WORKFLOW', 'BRZA_WORKSPACE', 'ORCA_USER_DATA_PATH',
                                                          'ORCA_CLI_COMMAND')},
-                    'HOME': str(self.home), 'BRZA_REGISTRY': str(self.home / 'registro.toml'),
+                    # no Windows o Path.home() lê o USERPROFILE, e só o HOME deixava o install no ~/.local/bin real
+                    'HOME': str(self.home), 'USERPROFILE': str(self.home), 'BRZA_REGISTRY': str(self.home / 'registro.toml'),
                     'PYTHONDONTWRITEBYTECODE': '1'}
 
     def run_install(self, *argv):

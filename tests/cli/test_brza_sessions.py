@@ -967,6 +967,7 @@ class CloudPortTest(unittest.TestCase):
         agent.chmod(0o755)
         env = {
             'HOME': str(home),
+            'USERPROFILE': str(home),
             'PATH': f'{bindir}{os.pathsep}/usr/bin',
             'BRZA_CURSOR_API_KEY': 'brza-test-key-not-real',
             'CURSOR_API_KEY': '',

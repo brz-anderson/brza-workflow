@@ -335,7 +335,7 @@ class DiscoverTest(unittest.TestCase):
         self.home = self.base / 'home'
         legacy = self.home / 'Projects' / 'brza-workspace'  # onde o legado do X10 cairia
         legacy.mkdir(parents=True)
-        env = {'HOME': str(self.home), 'BRZA_REGISTRY': str(self.base / 'nenhum.toml')}
+        env = {'HOME': str(self.home), 'USERPROFILE': str(self.home), 'BRZA_REGISTRY': str(self.base / 'nenhum.toml')}
         p = patch.dict(os.environ, env)
         p.start()
         self.addCleanup(p.stop)

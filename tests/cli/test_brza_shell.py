@@ -58,7 +58,7 @@ class ShellBlockTest(unittest.TestCase):
         (links / 'brza-agents').symlink_to(BIN / 'brza-agents')
         (real / 'claude').write_text(FAKE_CLAUDE)
         (real / 'claude').chmod(0o755)
-        self.env = {'HOME': str(self.base), 'PATH': f'{links}:{real}:{py}:/usr/bin:/bin', 'ZDOTDIR': str(self.base),
+        self.env = {'HOME': str(self.base), 'USERPROFILE': str(self.base), 'PATH': f'{links}:{real}:{py}:/usr/bin:/bin', 'ZDOTDIR': str(self.base),
                     'BRZA_REGISTRY': str(registry), 'PYTHONDONTWRITEBYTECODE': '1'}
 
     def claude(self, cwd: Path, *argv: str, env: dict | None = None, fallback: bool = True):

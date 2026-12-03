@@ -80,7 +80,7 @@ class InitBase(unittest.TestCase):
         self.gitconfig = self.base / 'gitconfig'
         self.gitconfig.write_text('[user]\n\tname = Ana Souza\n\temail = 77+anasouza@users.noreply.github.com\n')
         self.registry = self.base / 'config' / 'brza' / 'workspaces.toml'
-        self.env = {'HOME': str(self.home), 'GIT_CONFIG_GLOBAL': str(self.gitconfig), 'GIT_CONFIG_NOSYSTEM': '1',
+        self.env = {'HOME': str(self.home), 'USERPROFILE': str(self.home), 'GIT_CONFIG_GLOBAL': str(self.gitconfig), 'GIT_CONFIG_NOSYSTEM': '1',
                     'BRZA_REGISTRY': str(self.registry), 'BRZA_WORKFLOW': str(self.flow),
                     'PYTHONDONTWRITEBYTECODE': '1'}
         patcher = patch.dict(os.environ, self.env)
