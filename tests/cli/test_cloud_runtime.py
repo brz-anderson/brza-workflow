@@ -11,11 +11,13 @@ import io
 import json
 import os
 import runpy
+import shutil
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -88,6 +90,11 @@ if leak_cache:
 if behavior == "timeout":
     time.sleep(30)
 session = os.environ.get("BRZA_FAKE_SESSION", "sess-p7")
+chat_dir = home / ".config" / "cursor" / "chats" / "bucket" / session
+chat_dir.mkdir(parents=True, exist_ok=True)
+marker = chat_dir / "agent.json"
+if not marker.exists():
+    marker.write_text("agent")
 body = {
     "type": "result",
     "subtype": "success",
@@ -1362,7 +1369,7 @@ class CloudRuntimeTest(unittest.TestCase):
             self.unlock_directories()
 
     def test_orphan_store_without_a_lock_expires_by_mtime(self):
-        ttl = 1000
+        ttl = 3600
         runtime = self.runtime_for(keep_home=True, orphan_ttl_s=ttl)
         home = Path(runtime._home_for('p7'))
         root = home.parent
@@ -1390,7 +1397,7 @@ class CloudRuntimeTest(unittest.TestCase):
         self.assertFalse(self.tree_contains(stale, 'velha'))
 
     def test_orphan_store_with_a_lock_survives_a_stale_mtime(self):
-        ttl = 1000
+        ttl = 3600
         runtime = self.runtime_for(keep_home=True, orphan_ttl_s=ttl)
         home = Path(runtime._home_for('p7'))
         locked = home.parent / 'locked'
@@ -1489,7 +1496,7 @@ class CloudRuntimeTest(unittest.TestCase):
             first._owned_locks[os.path.normpath(home)])
 
     def test_ttl_outside_the_range_refuses_on_one_line(self):
-        for value in (59, 0, -1, True, 60.0, ORPHAN_TTL_MAX + 1):
+        for value in (59, 60, 3599, 0, -1, True, 60.0, ORPHAN_TTL_MAX + 1):
             with self.subTest(value=value):
                 with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
                     cloud_runtime.CloudRuntime(
@@ -1497,14 +1504,14 @@ class CloudRuntimeTest(unittest.TestCase):
                 message = str(caught.exception)
                 self.assertEqual(message, cloud_runtime.ORPHAN_TTL_ERROR)
                 self.assertNotIn('\n', message)
-        for raw in ('nope', '59', '604801', '24h'):
+        for raw in ('nope', '59', '60', '3599', '604801', '24h'):
             with self.subTest(raw=raw):
                 env = self.env()
                 env['BRZA_CLOUD_ORPHAN_TTL'] = raw
                 with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
                     cloud_runtime.CloudRuntime(env=env, log_path=str(self.log), timeout_s=2)
                 self.assertEqual(str(caught.exception), cloud_runtime.ORPHAN_TTL_ERROR)
-        for raw in ('60', '604800', '86400'):
+        for raw in ('3600', '604800', '86400'):
             with self.subTest(raw=raw):
                 env = self.env()
                 env['BRZA_CLOUD_ORPHAN_TTL'] = raw
@@ -1531,7 +1538,7 @@ class CloudRuntimeTest(unittest.TestCase):
         self.assertNotIn(SECRET, text)
 
     def test_a_future_mtime_counts_as_expired(self):
-        runtime = self.runtime_for(keep_home=True, orphan_ttl_s=1000)
+        runtime = self.runtime_for(keep_home=True, orphan_ttl_s=3600)
         home = Path(runtime._home_for('p7'))
         orphan = home.parent / 'future'
         store = self.plant_config_chat(orphan, 'sess-future', 'amanha')
@@ -1544,7 +1551,7 @@ class CloudRuntimeTest(unittest.TestCase):
         self.assertTrue((orphan / 'persona.json').is_file())
 
     def test_close_drops_an_expired_orphan_store(self):
-        runtime = self.runtime_for(keep_home=True, orphan_ttl_s=1000)
+        runtime = self.runtime_for(keep_home=True, orphan_ttl_s=3600)
         runtime.open(self.spec())
         home = Path(runtime._homes['p7'])
         orphan = home.parent / 'late'
@@ -1553,7 +1560,7 @@ class CloudRuntimeTest(unittest.TestCase):
         (orphan / 'persona.json').write_text(json.dumps({
             'session_id': 'sess-late', 'persona': 'late',
         }), encoding='utf-8')
-        self.age_files(orphan, time.time() - 2000)
+        self.age_files(orphan, time.time() - 7200)
         runtime.close()
         self.runtime = None
         self.assertFalse(store.exists())
@@ -1658,6 +1665,243 @@ class CloudRuntimeTest(unittest.TestCase):
         self.assertTrue(lock.is_file())
         self.assertFalse(str(lock).startswith(str(home) + os.sep))
 
+    def test_send_refuses_when_the_chat_store_is_gone_and_clears_the_id(self):
+        runtime = self.runtime_for(keep_home=True)
+        opened = runtime.open(self.spec())
+        home = Path(runtime._home_for('p7'))
+        shutil.rmtree(home / '.config' / 'cursor' / 'chats')
+        before = (self.tmp / 'capture.json').read_text(encoding='utf-8')
+        with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
+            runtime.send(opened.session_id, 'de novo')
+        message = str(caught.exception)
+        self.assertEqual(message, cloud_runtime.SESSION_EXPIRED)
+        self.assertNotIn('\n', message)
+        self.assertEqual((self.tmp / 'capture.json').read_text(encoding='utf-8'), before)
+        self.assertNotIn('--resume', self.capture()['argv'])
+        meta = json.loads((home / 'persona.json').read_text(encoding='utf-8'))
+        self.assertNotIn('session_id', meta)
+        self.assertEqual(meta['persona'], 'p7')
+        self.assertEqual(meta['model'], MODEL)
+        self.assertEqual(meta['workspace'], str(self.tmp / 'workspace'))
+
+    def test_send_refuses_after_another_persona_drops_the_expired_store(self):
+        first = self.runtime_for(keep_home=True, orphan_ttl_s=3600)
+        opened = first.open(self.spec())
+        home = Path(first._home_for('p7'))
+        self.age_files(home, time.time() - 7200)
+        self.assertTrue((home / 'persona.json').is_file())
+        second = cloud_runtime.CloudRuntime(
+            env=self.env(), log_path=str(self.tmp / 'other.jsonl'), timeout_s=2,
+            keep_home=True, orphan_ttl_s=3600)
+        second.open(self.spec(persona='outra'))
+        store = home / '.config' / 'cursor' / 'chats'
+        self.assertFalse(store.exists())
+        meta = json.loads((home / 'persona.json').read_text(encoding='utf-8'))
+        self.assertEqual(meta['session_id'], opened.session_id)
+        self.assertEqual(meta['persona'], 'p7')
+        before = (self.tmp / 'capture.json').read_text(encoding='utf-8')
+        saved = {key: os.environ.get(key) for key in (
+            'HOME', 'PATH', 'BRZA_FAKE_CAPTURE', 'BRZA_FAKE_BEHAVIOR', 'BRZA_FAKE_SESSION',
+            'BRZA_CURSOR_API_KEY', 'BRZA_CLOUD_ORPHAN_TTL', 'CURSOR_API_KEY')}
+        err = io.StringIO()
+        try:
+            os.environ.update(self.env())
+            os.environ.pop('CURSOR_API_KEY', None)
+            os.environ['BRZA_CLOUD_ORPHAN_TTL'] = '3600'
+            with redirect_stderr(err):
+                code = cloud_runtime.main(['send', '--session', opened.session_id, '--prompt', 'de novo'])
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        text = err.getvalue().strip()
+        self.assertNotEqual(code, 0)
+        self.assertNotIn('\n', text)
+        self.assertIn(cloud_runtime.SESSION_EXPIRED, text)
+        self.assertNotIn('Traceback', text)
+        self.assertEqual((self.tmp / 'capture.json').read_text(encoding='utf-8'), before)
+        meta = json.loads((home / 'persona.json').read_text(encoding='utf-8'))
+        self.assertNotIn('session_id', meta)
+        self.assertEqual(meta['persona'], 'p7')
+        self.assertEqual(meta['model'], MODEL)
+        second.close()
+
+    def test_close_leaves_the_turn_files_until_the_other_process_releases(self):
+        ready = self.tmp / 'ready'
+        release = self.tmp / 'release'
+        env = self.env(BRZA_FAKE_BEHAVIOR='hold', BRZA_FAKE_READY=str(ready), BRZA_FAKE_RELEASE=str(release))
+        env['BRZA_BIN'] = str(ROOT / 'bin')
+        env['BRZA_CLIENT_BIN'] = str(ROOT / 'packages' / 'client' / 'bin')
+        env['BRZA_TEST_LOG'] = str(self.log)
+        env['BRZA_TEST_WORKSPACE'] = str(self.tmp / 'workspace')
+        holder = subprocess.Popen(
+            [sys.executable, '-c', HOLDING_TURN],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        closer = None
+
+        def stop():
+            release.write_text('go')
+            for proc in (closer, holder):
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        self.addCleanup(stop)
+        deadline = time.time() + 15
+        while time.time() < deadline and not ready.is_file():
+            if holder.poll() is not None:
+                self.fail(holder.stderr.read())
+            time.sleep(0.05)
+        self.assertTrue(ready.is_file())
+        home = Path(env['HOME']) / '.local' / 'share' / 'brza' / 'cloud-runtime' / 'p7'
+        state = home / '.config' / 'cursor' / 'session-state'
+        repo = home / 'repo.json'
+        closer = subprocess.Popen(
+            [sys.executable, '-c', CLOSING_TURN],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding='utf-8')
+        deadline = time.time() + 1.5
+        while time.time() < deadline and closer.poll() is None:
+            time.sleep(0.05)
+        self.assertIsNone(closer.poll())
+        self.assertEqual(state.read_text(encoding='utf-8'), 'held-state')
+        self.assertEqual(repo.read_text(encoding='utf-8'), 'held-repo')
+        release.write_text('go')
+        stdout, stderr = closer.communicate(timeout=15)
+        self.assertEqual(closer.returncode, 0, stderr)
+        self.assertFalse(state.exists())
+        self.assertFalse(repo.exists())
+        self.assertTrue((home / 'persona.json').is_file())
+        holder.communicate(timeout=15)
+
+    def test_close_refuses_when_this_process_already_holds_the_lock(self):
+        runtime = self.runtime_for(keep_home=True)
+        home = Path(runtime._home_for('p7'))
+        home.mkdir(parents=True, exist_ok=True)
+        (home / 'persona.json').write_text(json.dumps({
+            'session_id': 'sess-p7', 'persona': 'p7', 'model': MODEL,
+            'workspace': str(self.tmp / 'workspace'),
+        }), encoding='utf-8')
+        state = home / '.config' / 'cursor' / 'session-state'
+        state.parent.mkdir(parents=True)
+        state.write_text('held-state', encoding='utf-8')
+        repo = home / 'repo.json'
+        repo.write_text('held-repo', encoding='utf-8')
+        runtime._homes['p7'] = str(home)
+        runtime._sessions['sess-p7'] = {'session_id': 'sess-p7', 'persona': 'p7'}
+        runtime._acquire_home_lock(str(home))
+        second = cloud_runtime.CloudRuntime(
+            env=self.env(), log_path=str(self.tmp / 'other.jsonl'), timeout_s=2, keep_home=True)
+        second._homes['p7'] = str(home)
+        second._sessions['sess-p7'] = {'session_id': 'sess-p7', 'persona': 'p7'}
+        box = {}
+
+        def attempt():
+            try:
+                second.close()
+            except cloud_runtime.CloudTurnError as exc:
+                box['error'] = exc
+        thread = threading.Thread(target=attempt)
+        thread.start()
+        thread.join(2)
+        if thread.is_alive():
+            runtime._release_home_lock(str(home))
+            thread.join(3)
+            self.fail('close esperou o lock deste processo')
+        self.assertIn('error', box)
+        self.assertIn(cloud_runtime.LOCK_IN_USE, str(box['error']))
+        self.assertNotIn('\n', str(box['error']))
+        self.assertEqual(state.read_text(encoding='utf-8'), 'held-state')
+        self.assertEqual(repo.read_text(encoding='utf-8'), 'held-repo')
+        self.assertNotIn(os.path.normpath(home), second._owned_locks)
+
+    def test_lock_dir_refuses_a_loose_mode_a_symlink_and_a_followed_lock(self):
+        runtime = self.runtime_for(keep_home=True)
+        home = runtime._home_for('p7')
+        os.makedirs(home, exist_ok=True)
+        lock_dir = Path(cloud_runtime._lock_path(home)).parent
+
+        def reset():
+            for key, fd in list(cloud_runtime._PROCESS_LOCKS.items()):
+                cloud_runtime._PROCESS_LOCKS.pop(key, None)
+                cloud_runtime._release_fd(fd)
+            runtime._owned_locks.clear()
+            if lock_dir.is_symlink():
+                lock_dir.unlink()
+            elif lock_dir.exists():
+                os.chmod(lock_dir, 0o700)
+                shutil.rmtree(lock_dir)
+
+        self.addCleanup(reset)
+        with self.subTest(case='loose'):
+            reset()
+            lock_dir.mkdir(parents=True)
+            os.chmod(lock_dir, 0o755)
+            with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
+                runtime._acquire_home_lock(home)
+            self.assertEqual(str(caught.exception), cloud_runtime.LOCK_DIR_REFUSED)
+            self.assertEqual(lock_dir.stat().st_mode & 0o777, 0o755)
+            self.assertNotIn(os.path.normpath(home), cloud_runtime._PROCESS_LOCKS)
+        with self.subTest(case='symlink-dir'):
+            reset()
+            target = self.tmp / 'lock-target'
+            target.mkdir()
+            lock_dir.symlink_to(target)
+            with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
+                runtime._acquire_home_lock(home)
+            self.assertEqual(str(caught.exception), cloud_runtime.LOCK_DIR_REFUSED)
+            self.assertEqual(list(target.iterdir()), [])
+            self.assertNotIn(os.path.normpath(home), cloud_runtime._PROCESS_LOCKS)
+        with self.subTest(case='symlink-file'):
+            reset()
+            lock_dir.mkdir(parents=True)
+            os.chmod(lock_dir, 0o700)
+            outside = self.tmp / 'outside-lock'
+            outside.write_text('fora', encoding='utf-8')
+            Path(cloud_runtime._lock_path(home)).symlink_to(outside)
+            with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
+                runtime._acquire_home_lock(home)
+            self.assertEqual(str(caught.exception), cloud_runtime.LOCK_IN_USE)
+            self.assertEqual(outside.read_text(encoding='utf-8'), 'fora')
+            self.assertNotIn(os.path.normpath(home), cloud_runtime._PROCESS_LOCKS)
+            fd = os.open(outside, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+        with self.subTest(case='orphan-loose'):
+            reset()
+            orphan = Path(home).parent / 'orphan'
+            store = self.plant_config_chat(orphan, 'sess-orphan', 'fica')
+            (orphan / 'persona.json').write_text(json.dumps({
+                'session_id': 'sess-orphan', 'persona': 'orphan',
+            }), encoding='utf-8')
+            lock_dir.mkdir(parents=True)
+            os.chmod(lock_dir, 0o755)
+            with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
+                cloud_runtime._drop_orphan_chat_stores(runtime, None, '', [False, False])
+            self.assertEqual(str(caught.exception), cloud_runtime.LOCK_DIR_REFUSED)
+            self.assertTrue(store.is_file())
+            self.assertEqual(lock_dir.stat().st_mode & 0o777, 0o755)
+        with self.subTest(case='orphan-busy'):
+            reset()
+            orphan = Path(home).parent / 'busy'
+            store = self.plant_config_chat(orphan, 'sess-busy', 'segura')
+            (orphan / 'persona.json').write_text(json.dumps({
+                'session_id': 'sess-busy', 'persona': 'busy',
+            }), encoding='utf-8')
+            self.age_files(orphan, time.time() - 7200)
+            fd = cloud_runtime._open_lock_fd(cloud_runtime._lock_path(str(orphan)))
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                cloud_runtime._drop_orphan_chat_stores(runtime, None, '', [False, False])
+                self.assertTrue(store.is_file())
+                self.assertEqual(store.read_text(encoding='utf-8'), 'segura')
+            finally:
+                cloud_runtime._release_fd(fd)
+
 
 HOLDING_TURN = r'''
 import os, sys
@@ -1707,6 +1951,15 @@ try:
             counter.write_text(str(value + 1))
 finally:
     runtime._release_home_lock(home)
+'''
+
+
+CLOSING_TURN = r'''
+import os, sys
+sys.path.insert(0, os.environ["BRZA_BIN"])
+sys.path.insert(0, os.environ["BRZA_CLIENT_BIN"])
+import cloud_runtime
+sys.exit(cloud_runtime.main(["close"]))
 '''
 
 

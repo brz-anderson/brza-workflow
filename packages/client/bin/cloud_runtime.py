@@ -16,10 +16,13 @@ diretório da sessão ativa, em `.config/cursor/chats` e em
 `keep_home` falso apaga o home. Arquivo que ficar fora dessa lista recusa o turno. No
 `open` e no `close`, a mesma lista vale para a persona órfã, e só com `LOCK_EX` sem
 espera. Se o lock não vier, esse home fica intocado. Sem lock, o store sai pelo mtime.
-O TTL fica entre 60 s e 7 d (`BRZA_CLOUD_ORPHAN_TTL`, em segundos); valor inválido ou
+O TTL fica entre 1 h e 7 d (`BRZA_CLOUD_ORPHAN_TTL`, em segundos); valor inválido ou
 fora da faixa recusa numa linha. mtime no futuro conta como expirado. Sobra na órfã
-vira uma linha e o turno da outra persona segue. O lock mora fora do home e não é
-apagado. Arquivo de estado da CLI é lido pelo conteúdo antes da limpeza: a chave, ou
+vira uma linha e o turno da outra persona segue. O `send` só usa o id ativo se o
+diretório `.config/cursor/chats/*/<id>` existe; sem ele, o id sai do `persona.json`
+e o turno é recusado. O lock mora fora do home, num diretório `0700` que não é
+symlink, e não é apagado. Arquivo de estado da CLI é lido pelo conteúdo antes da
+limpeza: a chave, ou
 leitura que falha, recusa o turno, e o arquivo sai quando a remoção dá. Chat,
 `auth.json` ou a chave que continuar no home também recusa. Depois do turno, diretório
 fica `0700` e arquivo `0600`.
@@ -73,14 +76,16 @@ TRANSCRIPT_KEY_WARNING = 'cloud: o transcript continha a chave e foi apagado.'
 OUTSIDE_ALLOWLIST = (
     'cloud: ficou arquivo fora da lista do home da persona. O turno foi recusado.')
 ORPHAN_TTL_S = 24 * 60 * 60
-ORPHAN_TTL_MIN_S = 60
+ORPHAN_TTL_MIN_S = 60 * 60
 ORPHAN_TTL_MAX_S = 7 * 24 * 60 * 60
 ORPHAN_TTL_ERROR = (
-    'cloud: BRZA_CLOUD_ORPHAN_TTL precisa ser um inteiro entre 60 segundos e 7 dias.')
+    'cloud: BRZA_CLOUD_ORPHAN_TTL precisa ser um inteiro entre 1 hora e 7 dias.')
 ORPHAN_LEFTOVER_WARNING = (
     'cloud: a persona órfã ficou com sobra no home. A limpeza seguiu.')
+SESSION_EXPIRED = 'cloud: a sessão expirou ou foi fechada; abra uma nova.'
 LOCK_IN_USE = 'cloud: o home da persona já está em uso neste processo.'
 LOCK_UNAVAILABLE = 'cloud: este sistema não trava o home da persona.'
+LOCK_DIR_REFUSED = 'cloud: o diretório de locks da persona não está fechado.'
 LOCK_NAME = '.persona.lock'
 LOCK_DIR = 'cloud-runtime-locks'
 _PROCESS_LOCKS = {}
@@ -164,11 +169,20 @@ class CloudRuntime:
                           session=None, prompt=spec['prompt'])
 
     def send(self, session_id, prompt):
-        """Turno seguinte. O `session_id` do JSON do `open` vai em `--resume`."""
+        """Turno seguinte. O `session_id` do JSON do `open` vai em `--resume`.
+
+        Sem o diretório da sessão em `.config/cursor/chats`, o id sai do
+        `persona.json` e o turno é recusado.
+        """
         self._require_turn('send')
         if not isinstance(session_id, str) or not session_id:
             raise CloudTurnError('cloud: send precisa do session_id devolvido pelo open.')
         meta = self._meta_for(session_id)
+        label = _safe_name(meta.get('persona'))
+        home = self._homes.get(label) or self._home_for(meta['persona'])
+        if not _chat_store_exists(home, session_id):
+            self._forget_session(home, session_id)
+            raise CloudTurnError(SESSION_EXPIRED) from None
         return self._turn(capability='send', persona=meta['persona'], model=meta['model'],
                           workspace=meta['workspace'], mode=meta.get('mode') or 'agent',
                           session=session_id, prompt=prompt)
@@ -435,7 +449,7 @@ class CloudRuntime:
         try:
             proc = subprocess.Popen(
                 argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                env=env, text=True, start_new_session=True)
+                env=env, text=True, encoding='utf-8', errors='replace', start_new_session=True)
             try:
                 stdout, stderr = proc.communicate(timeout=self.timeout_s)
                 returncode = proc.returncode
@@ -530,12 +544,7 @@ class CloudRuntime:
             return
         if key in _PROCESS_LOCKS:
             raise CloudTurnError(LOCK_IN_USE) from None
-        path = _lock_path(home)
-        try:
-            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-            fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-        except OSError:
-            raise CloudTurnError(LOCK_IN_USE) from None
+        fd = _open_lock_fd(_lock_path(home))
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
         except OSError:
@@ -598,6 +607,22 @@ class CloudRuntime:
             return
         path = os.path.join(home, META_NAME)
         Path(path).write_text(json.dumps(clean, ensure_ascii=False), encoding='utf-8')
+        os.chmod(path, 0o600)
+
+    def _forget_session(self, home, session_id):
+        """Tira o id ativo. Os outros campos do `persona.json` ficam."""
+        self._sessions.pop(session_id, None)
+        path = os.path.join(home, META_NAME)
+        if os.path.islink(path) or not os.path.isfile(path):
+            return
+        try:
+            meta = json.loads(Path(path).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return
+        if not isinstance(meta, dict) or meta.get('session_id') != session_id:
+            return
+        meta.pop('session_id', None)
+        Path(path).write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
         os.chmod(path, 0o600)
 
     def _protected(self, path, workspace):
@@ -807,6 +832,34 @@ def _remove(path):
 
 def _config_chats(home):
     return os.path.join(home, '.config', 'cursor', 'chats')
+
+
+def _is_real_dir(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode)
+
+
+def _chat_store_exists(home, session_id):
+    """O store ativo é `.config/cursor/chats/<bucket>/<session_id>`, sem seguir link."""
+    if not isinstance(session_id, str) or session_id in ('', '.', '..'):
+        return False
+    if os.sep in session_id or (os.altsep and os.altsep in session_id):
+        return False
+    root = _config_chats(home)
+    if not _is_real_dir(root):
+        return False
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return False
+    for name in names:
+        bucket = os.path.join(root, name)
+        if _is_real_dir(bucket) and _is_real_dir(os.path.join(bucket, session_id)):
+            return True
+    return False
 
 
 def _warn_chat_key(warned):
@@ -1294,15 +1347,68 @@ def _lock_path(home):
     return os.path.join(parent, LOCK_DIR, os.path.basename(home))
 
 
+def _refuse_loose_lock_dir(directory):
+    if os.path.islink(directory) or not os.path.isdir(directory):
+        raise CloudTurnError(LOCK_DIR_REFUSED) from None
+    try:
+        mode = os.lstat(directory).st_mode
+    except OSError:
+        raise CloudTurnError(LOCK_DIR_REFUSED) from None
+    if not stat.S_ISDIR(mode) or (mode & 0o077):
+        raise CloudTurnError(LOCK_DIR_REFUSED) from None
+
+
+def _require_lock_dir(directory):
+    """Cria `cloud-runtime-locks` em 0700. Symlink ou modo frouxo recusa."""
+    if os.path.lexists(directory):
+        _refuse_loose_lock_dir(directory)
+        return
+    try:
+        os.mkdir(directory, 0o700)
+    except FileExistsError:
+        _refuse_loose_lock_dir(directory)
+        return
+    except OSError:
+        raise CloudTurnError(LOCK_DIR_REFUSED) from None
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        raise CloudTurnError(LOCK_DIR_REFUSED) from None
+    _refuse_loose_lock_dir(directory)
+
+
+def _open_lock_fd(path):
+    """Abre o arquivo de lock sem seguir symlink, a partir do diretório já conferido."""
+    directory = os.path.dirname(path)
+    _require_lock_dir(directory)
+    dir_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    file_flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        dirfd = os.open(directory, dir_flags)
+    except OSError:
+        raise CloudTurnError(LOCK_DIR_REFUSED) from None
+    try:
+        info = os.fstat(dirfd)
+        if not stat.S_ISDIR(info.st_mode) or (info.st_mode & 0o077):
+            raise CloudTurnError(LOCK_DIR_REFUSED) from None
+        return os.open(os.path.basename(path), file_flags, 0o600, dir_fd=dirfd)
+    except CloudTurnError:
+        raise
+    except OSError:
+        raise CloudTurnError(LOCK_IN_USE) from None
+    finally:
+        os.close(dirfd)
+
+
 def _try_orphan_lock(home):
     """`LOCK_EX|LOCK_NB`. None deixa o home intocado, inclusive o `_retain_home`."""
     if fcntl is None:
         return None
-    path = _lock_path(home)
     try:
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-    except OSError:
+        fd = _open_lock_fd(_lock_path(home))
+    except CloudTurnError as exc:
+        if exc.args and exc.args[0] == LOCK_DIR_REFUSED:
+            raise
         return None
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
