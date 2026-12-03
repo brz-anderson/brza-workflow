@@ -47,8 +47,8 @@ for b in $(git for-each-ref --format='%(refname:short)' refs/heads/workstream/);
 
 Link entre notas é Markdown relativo, com o H1 da nota de destino como rótulo, sem `[[wikilinks]]`, também para a nota
 de outro workstream.
-- **Conferir:** `python3 .claude/skills/notes-checker/scripts/check_notes.py`, que procura nos outros workstreams o alvo
-  que falta na árvore.
+- **Conferir:** `"${BRZA_PYTHON:-python3}" .claude/skills/notes-checker/scripts/check_notes.py`, que procura nos
+  outros workstreams o alvo que falta na árvore.
 - **Mover ou renomear:** o `move_note.py` ao lado, que reescreve os links do workstream em que roda.
 - **Nome acompanha o foco:** quando o foco de uma nota ou de um plano muda, o nome do arquivo, o H1 e os links mudam
   junto, com `move_note.py <origem> <destino> --title "<H1 novo>"`.
@@ -68,9 +68,9 @@ na `master` e as notas na branch do workstream; do `brza-studio`, na `master`.
 
 Cada turno, subagente, skill, comando digitado e chamada MCP vira uma linha com tempo e custo em
 `.measurements/measurements.jsonl`, fora do git, pelo hook de medição que o adaptador do runtime liga. O resumo sai do
-`python3 scripts/summarize_measurements.py`. A medição vale para toda sessão aberta neste repositório ou no
-`brza-studio` pela função do shell; **a sessão aberta sem ela não é medida**, e por isso falta de linha não quer dizer
-falta de uso.
+`"${BRZA_PYTHON:-python3}" scripts/summarize_measurements.py`. A medição vale para toda sessão aberta neste
+repositório ou no `brza-studio` pela função do shell; **a sessão aberta sem ela não é medida**, e por isso falta de
+linha não quer dizer falta de uso.
 
 ## O ferramental vive no escopo do projeto ou do workstream
 
@@ -134,8 +134,8 @@ tarefa. Cada um consulta a memória antes de começar e grava o que aprendeu ao 
 
 **O aprendizado se mede.** Toda linha da medição leva o `workstream`. A memória criada, editada ou apagada vira um
 evento `memory`, com o tipo e o nome. O turno conta as perguntas com opções: quantas saíram na recomendada, em outra
-opção e em texto livre. O `python3 scripts/summarize_measurements.py --by-workstream` mostra, por workstream e por
-dia, o custo por turno, as correções (memórias `feedback`), as memórias vivas e as rodadas.
+opção e em texto livre. O `"${BRZA_PYTHON:-python3}" scripts/summarize_measurements.py --by-workstream` mostra, por
+workstream e por dia, o custo por turno, as correções (memórias `feedback`), as memórias vivas e as rodadas.
 
 ## O modelo segue a tarefa
 

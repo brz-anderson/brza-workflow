@@ -173,13 +173,22 @@ class DoctorTest(unittest.TestCase):
         self.assertIn('BRZA_PYTHON', out)
         self.assertIn('brza sync', out)
 
-    def test_python_sh_falls_to_python_when_python3_does_not_answer(self):
+    def test_python_sh_falls_to_python_and_warns_the_norm_needs_brza_python(self):
         self.hooks_through_python_sh()
         self.answers['python3'] = False
         _, out = self.run_doctor()
         line = self.line(out, 'python dos hooks')
-        self.assertTrue(line.startswith('ok'), out)
+        self.assertTrue(line.startswith('AVISO'), out)
         self.assertIn('os hooks rodam com o python,', line)
+        self.assertIn('${BRZA_PYTHON:-python3}', line)
+        self.assertIn('BRZA_PYTHON=python', out)
+
+    def test_python_sh_with_brza_python_set_is_ok_without_python3(self):
+        self.hooks_through_python_sh()
+        os.environ['BRZA_PYTHON'] = 'python'
+        self.answers['python3'] = False
+        _, out = self.run_doctor()
+        self.assertTrue(self.line(out, 'python dos hooks').startswith('ok'), out)
 
     def test_no_python_answering_through_python_sh_is_an_error_without_the_sync(self):
         self.hooks_through_python_sh()

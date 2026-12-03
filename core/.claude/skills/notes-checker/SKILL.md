@@ -17,7 +17,7 @@ execuções. A skill só o roda e lê o resultado.
 ## Rodar a conferência
 
 ```bash
-python3 ${CLAUDE_SKILL_DIR}/scripts/check_notes.py
+"${BRZA_PYTHON:-python3}" ${CLAUDE_SKILL_DIR}/scripts/check_notes.py
 ```
 
 Sem `--root`, o script lê a raiz do repositório onde mora, de qualquer diretório. Raiz sem `work/`, `plans/` nem `wiki/`
@@ -35,7 +35,7 @@ Nunca use `mv` ou `git mv` cru numa nota: com links Markdown relativos, mover o 
 outras notas que apontam para ele quanto os links dentro dele que apontam para outras pastas. Use sempre:
 
 ```bash
-python3 ${CLAUDE_SKILL_DIR}/scripts/move_note.py <origem> <destino> [--title "<H1 novo>"] [--dry-run]
+"${BRZA_PYTHON:-python3}" ${CLAUDE_SKILL_DIR}/scripts/move_note.py <origem> <destino> [--title "<H1 novo>"] [--dry-run]
 ```
 
 **Foco novo, nome novo** (`work/README.md`, "Como funciona"): quando a nota ou o plano muda ou expande o foco, mudam
@@ -96,5 +96,5 @@ construção.
 
 ## Verificação dos scripts
 
-`python3 ${CLAUDE_SKILL_DIR}/tests/run.py` monta uma raiz de fixture com uma nota por regra e confere o nível de cada
-regra do `check_notes.py` e a reescrita de links do `move_note.py`.
+`"${BRZA_PYTHON:-python3}" ${CLAUDE_SKILL_DIR}/tests/run.py` monta uma raiz de fixture com uma nota por regra e
+confere o nível de cada regra do `check_notes.py` e a reescrita de links do `move_note.py`.

@@ -96,8 +96,8 @@ commit`, sem PR, com a identidade do `{{author.login}}`.
 1. **Grave só os caminhos da tarefa**: o plano dela e o worklog dela. Ao abrir `PLN`, o número sai do `brza note
    plan-open`, que o reserva no índice da `{{workspace.branch}}` antes de o plano ser gravado. O `phase` e o `status` saem do mapa
    do `plans/README.md`. Confira com o checador, de
-   qualquer diretório do workspace — `python3 ${CLAUDE_SKILL_DIR}/../notes-checker/scripts/check_notes.py` — antes de
-   commitar.
+   qualquer diretório do workspace —
+   `"${BRZA_PYTHON:-python3}" ${CLAUDE_SKILL_DIR}/../notes-checker/scripts/check_notes.py` — antes de commitar.
 2. **O que é de outra tarefa, esta sessão não executa** — outro plano, o trabalho de outra issue, o passo de código que
    roda no `{{code.name}}`. Grava só o pedido, numa issue ou numa linha no `Retomar` do plano dono, e a outra tarefa abre
    sessão nova. O pedido leva o passo, os arquivos, o `D` e o que as rodadas decidiram, citado como foi respondido.

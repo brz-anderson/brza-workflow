@@ -418,7 +418,7 @@ class FactsTest(unittest.TestCase):
         self.assertIn("Por papel: collector: lidas 1, sem marca 1, malformadas 0; designer: lidas 1, sem marca 0, malformadas 1",
                       text)
         self.assertIn("Auditorias: rodaram 1, custo US$ 0.0123, falharam 1, ignorados 2, rebaixados 0", text)
-        self.assertIn("Pendentes: 1 sem desfecho (inferido, abaixo de 80 ou custo) — python3 scripts/fact_outcome.py --pending --workstream all", text)
+        self.assertIn("Pendentes: 1 sem desfecho (inferido, abaixo de 80 ou custo) — \"${BRZA_PYTHON:-python3}\" scripts/fact_outcome.py --pending --workstream all", text)
 
     def test_table_shows_the_downgraded_per_row_and_in_the_audits_line(self):
         rows = [fact("2026-10-28", "designer", "F1", "lido", 95), downgraded("a1", "F1"),

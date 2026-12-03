@@ -46,7 +46,7 @@ estimate_h: 2
 > Comando determinístico que sai com `0` quando o estado-alvo está completo e zero vestígios do formato antigo restam.
 
 ```bash
-python3 .claude/skills/notes-checker/scripts/check_notes.py
+"${BRZA_PYTHON:-python3}" .claude/skills/notes-checker/scripts/check_notes.py
 ```
 
 ## Como desfazer

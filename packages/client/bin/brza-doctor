@@ -7,7 +7,8 @@
       ERRO  medição: o .claude/settings.json do workspace sem o measure.py, ou BRZA_WORKSPACE fora do ambiente
       ERRO  python dos hooks: nenhum Python dos hooks do núcleo responde, na ordem do .claude/hooks/python.sh (a
             BRZA_PYTHON; senão o python3 e o python) — no Windows, o python3 do PATH é o atalho da Microsoft Store
-      AVISO python dos hooks: o workspace liga os hooks e não tem o .measurements/, que nenhum hook gravou
+      AVISO python dos hooks: o workspace liga os hooks e não tem o .measurements/, que nenhum hook gravou; ou o python3
+            não responde e falta a BRZA_PYTHON, que os comandos da norma ("${BRZA_PYTHON:-python3}") usam
       ERRO  links: algum brza-* do checkout do brza-workflow (bin/ e packages/client/bin/) ou do scripts/brza/ do workspace
             sem o link certo em ~/.local/bin, ou link brza-* sem alvo (o link_state do brza-install)
       ERRO  registro: o workspace do cwd com `[code].path` e sem entrada no ~/.config/brza/workspaces.toml, o registro
@@ -160,6 +161,11 @@ def hooks_python() -> dict:
         return result('AVISO', check, f'o {python} responde, mas {root / ".measurements"} não existe: nenhum hook mediu',
                       'abra uma sessão do Claude Code no workspace e rode o brza doctor de novo; se a pasta não aparecer, '
                       'os hooks não estão rodando')
+    if not chosen and python != 'python3':
+        return result('AVISO', check, f'os hooks rodam com o {python}, mas o python3 não responde, e os comandos da norma, '
+                      '"${BRZA_PYTHON:-python3}", caem nele sem a BRZA_PYTHON',
+                      f'defina BRZA_PYTHON={python} no ambiente que abre o Claude Code (no Windows, nas variáveis de '
+                      'ambiente do usuário)')
     return result('ok', check, f'os hooks rodam com o {python}, e o .measurements/ existe')
 
 

@@ -366,6 +366,6 @@ DIFFERENCES.append(Difference(
 DIFFERENCES.append(Difference(
     ".claude/skills/close-task/SKILL.md", "norma-comum",
     'python3 scripts/summarize_measurements.py --by-task --pending --session "$CLAUDE_CODE_SESSION_ID"',
-    'python3 scripts/summarize_measurements.py --by-task --pending --session "$CLAUDE_CODE_SESSION_ID" \\\n'
+    '"${BRZA_PYTHON:-python3}" scripts/summarize_measurements.py --by-task --pending --session "$CLAUDE_CODE_SESSION_ID" \\\n'
     '  --workstream "$(git branch --show-current | sed \'s|^workstream/||\')"',
 ))

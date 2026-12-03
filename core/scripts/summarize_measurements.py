@@ -412,7 +412,7 @@ def to_json_by_workstream(days):
 FACT_BANDS = ("90+", "80–89", "<80")
 FACT_KINDS = ("rodado", "lido", "doc", "inferido")
 FACT_CLASSES = ("fato", "custo")
-PENDING_HINT = "python3 scripts/fact_outcome.py --pending --workstream all"  # a contagem é de todos os workstreams (PLN-005/R10.3)
+PENDING_HINT = '"${BRZA_PYTHON:-python3}" scripts/fact_outcome.py --pending --workstream all'  # a contagem é de todos os workstreams (PLN-005/R10.3)
 
 
 def fact_band(confidence):

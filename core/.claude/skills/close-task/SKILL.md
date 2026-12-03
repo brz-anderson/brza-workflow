@@ -29,7 +29,7 @@ ls work/worklogs/ | grep "^$(date +%F)-"
 ## 2. O que o commit vai fechar
 
 ```bash
-python3 scripts/summarize_measurements.py --by-task --pending --session "$CLAUDE_CODE_SESSION_ID" \
+"${BRZA_PYTHON:-python3}" scripts/summarize_measurements.py --by-task --pending --session "$CLAUDE_CODE_SESSION_ID" \
   --workstream "$(git branch --show-current | sed 's|^workstream/||')"
 ```
 
@@ -65,9 +65,9 @@ não se aplica: o commit sai sem carimbo de sessão.
   no lugar, nunca empilhado. O que a tarefa fez vai ao worklog, e não ao `Retomar`. O `## Worklogs` ganha a linha com a
   data, os IDs e o link do worklog. A forma está no `plans/README.md`.
 - **Sem plano:** o pendente vira issue em `work/issues/`, ou linha no `Retomar` do plano dono.
-- **Os fatos a conferir:** `python3 scripts/fact_outcome.py --pending` lista os fatos `inferido`, abaixo de 80 e os
-  custos do workstream sem desfecho. O que a sonda, a rodada ou a execução da tarefa respondeu vai ao
-  `fact_outcome.py` com a `--ref`; o resto fica.
+- **Os fatos a conferir:** `"${BRZA_PYTHON:-python3}" scripts/fact_outcome.py --pending` lista os fatos `inferido`,
+  abaixo de 80 e os custos do workstream sem desfecho. O que a sonda, a rodada ou a execução da tarefa respondeu vai
+  ao `fact_outcome.py` com a `--ref`; o resto fica.
 
 ## 5. A memória
 

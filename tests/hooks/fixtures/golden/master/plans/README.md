@@ -52,7 +52,7 @@ worklog.
   `work/reviews/`, `work/decisions/` ou `work/issues/` que linka o plano e falta na seção dele — a issue vale também no
   `### Fora de escopo` e no `origin_ref`. `done` e `dropped` ficam como fecharam. Os vocabulários de `phase` e `origin`
   estão no script e nesta norma: mudou um, muda o outro no mesmo commit. O script é a skill `notes-checker`
-  (`python3 .claude/skills/notes-checker/scripts/check_notes.py`, da raiz).
+  (`"${BRZA_PYTHON:-python3}" .claude/skills/notes-checker/scripts/check_notes.py`, da raiz).
 - **O `brza note commit` recusa o plano aberto sem o worklog do dia**: o `-plan.md` sem a linha de hoje no
   `## Worklogs` não recebe commit depois de um dia com commits e sem a linha dele, nem passa de 10 commits no dia. A
   tarefa fecha num worklog na hora em que fecha; a saída é o worklog de hoje e a linha dele no mesmo commit, pela skill
