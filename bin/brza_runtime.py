@@ -77,7 +77,11 @@ def runtime_file() -> Path:
 
 def brza(*args):
     """Roda o CLI com `--json` e devolve o `result`; erro vira BrzaError."""
-    r = subprocess.run([cli_command(), *args, '--json'], capture_output=True, text=True)
+    try:
+        r = subprocess.run([cli_command(), *args, '--json'], capture_output=True, text=True,
+                           encoding='utf-8')
+    except UnicodeError as error:
+        raise BrzaError(f'brza {" ".join(args)} falhou: {error}') from None
     try:
         out = json.loads(r.stdout)
     except json.JSONDecodeError:
@@ -174,7 +178,7 @@ def rpc(method, params=None, timeout: float = 10.0):
         # o CLI do app diz isso no launch; sem o chat de origem, o app mostra a mensagem como a da pessoa
         request['orchestrationCompatibilityEvidence'] = {'agentSessionId': chat}
     try:
-        buffer = EXCHANGES[kind](kinds[kind], (json.dumps(request) + '\n').encode(), timeout)
+        buffer = EXCHANGES[kind](kinds[kind], (json.dumps(request) + '\n').encode('utf-8'), timeout)
     except (OSError, TimeoutError) as e:
         raise BrzaError(f'{method}: o runtime não respondeu ({e})') from None
     try:

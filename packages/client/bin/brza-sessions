@@ -62,6 +62,23 @@ SESSION_MAP = WORKSPACE / '.sessions' / 'sessions.jsonl' if WORKSPACE else None 
 WAIT_SECONDS = 60.0
 
 
+def configure_stdio():
+    """A entrada e a saída ficam em UTF-8, mesmo com o locale ou o PYTHONIOENCODING noutro codec."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, 'reconfigure', None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding='utf-8')
+        except (OSError, ValueError):
+            continue
+
+
+def read_utf8(path: Path) -> str:
+    """Lê título, prompt ou texto de envio em UTF-8, sem o codec do locale."""
+    return Path(path).read_text(encoding='utf-8')
+
+
 class AlreadyRunning(BrzaError):
     """Outro processo terminou de abrir este nome enquanto se aguardava a trava."""
 
@@ -77,13 +94,16 @@ def record(event: str, **fields):
 
 
 def session_map() -> dict[str, dict]:
-    """O mapa dobrado, por chat: o `open` liga o nome ao chat, o `title` e o `session` atualizam, o `close` desliga."""
+    """O mapa dobrado, por chat: o `open` liga o nome ao chat, o `title` e o `session` atualizam, o `close` desliga.
+
+    A leitura é UTF-8. Um byte que não cabe em UTF-8 vira o caractere de substituição, e o mapa antigo ainda dobra.
+    Falha de leitura devolve o mapa vazio."""
     entries: dict[str, dict] = {}
     if SESSION_MAP is None:
         return entries
     try:
         lines = SESSION_MAP.read_text(encoding='utf-8', errors='replace').splitlines()
-    except OSError:
+    except (OSError, UnicodeError):
         return entries
     for line in lines:
         try:
@@ -450,7 +470,10 @@ def send_command(args):
             raise BrzaError('use send <nome> <texto>, ou nomes/--prefix com --text/--file')
         args.names, text = args.names[:1], args.names[1]
     else:
-        text = args.file.read_text(encoding='utf-8') if args.file else args.text
+        try:
+            text = read_utf8(args.file) if args.file else args.text
+        except (OSError, UnicodeError) as error:
+            raise BrzaError(str(error)) from None
     targets = selected(args)
     if args.operation and len(targets) != 1:
         raise BrzaError('--operation exige exatamente um nome')
@@ -998,7 +1021,7 @@ def launch_worker(name,agent,checkout,prompt,model=None,effort=None):
         raise BrzaError('abertura de worker exige ORCA_AGENT_SESSION_ID ou ORCA_TERMINAL_HANDLE próprios; nenhuma sessão foi aberta')
     if SESSION_MAP is None:require_workspace()
     SESSION_MAP.parent.mkdir(parents=True,exist_ok=True)
-    with (SESSION_MAP.parent/'.open.lock').open('a') as lock:
+    with (SESSION_MAP.parent/'.open.lock').open('a', encoding='utf-8') as lock:
         lock_exclusive(lock)
         if mapped_and_open(name):
             raise AlreadyRunning(name)
@@ -1013,9 +1036,9 @@ def launch_worker(name,agent,checkout,prompt,model=None,effort=None):
             result=brza(*args)
         except BrzaError as error:
             recovery.write_text(json.dumps({'name':name,'operation':operation,'argv':args,
-                                           'error':str(error),'receipt':error.body},ensure_ascii=False),encoding='utf-8')
+                                           'error':str(error),'receipt':error.body},ensure_ascii=False), encoding='utf-8')
             raise BrzaError(f'{error}; não relance: confira {recovery}',body=error.body) from None
-        recovery.write_text(json.dumps({'name':name,'operation':operation,'receipt':result},ensure_ascii=False),encoding='utf-8')
+        recovery.write_text(json.dumps({'name':name,'operation':operation,'receipt':result},ensure_ascii=False), encoding='utf-8')
         dispatch=result.get('dispatchId')
         if not dispatch:
             raise BrzaError('worker-start não devolveu Dispatch; confira o recibo antes de repetir: '+json.dumps(result))
@@ -1124,8 +1147,8 @@ def diag_cloud(argv):
     if args.dry_run:
         print('abriria: ' + shlex.join(planned))
         return 0
-    runtime = CloudRuntime()
     try:
+        runtime = CloudRuntime()
         runtime._require_turn('open')
     except BrzaError as error:
         print(f'CHECK:    {error}')
@@ -1154,14 +1177,16 @@ def cloud_send(runtime, argv):
 
 
 def main():
+    configure_stdio()
     try:
         forced, argv = split_runtime(sys.argv[1:])
+        if not (argv and argv[0] == 'diag-cloud'):
+            chosen = select_runtime(forced)
     except BrzaError as error:
         print(f'CHECK:    {error}')
         return 1
     if argv and argv[0] == 'diag-cloud':
         return diag_cloud(argv[1:])
-    chosen = select_runtime(forced)
     # -h/--help é o uso do parser de hoje, antes do despacho: na cloud o verbo cairia em open.
     if chosen.name == 'cloud' and not (argv and argv[0] in ('-h', '--help')):
         try:
@@ -1208,8 +1233,8 @@ def main():
         print(f'recusado: {e}')
         return 1
     try:
-        prompt = args.prompt_file.read_text(encoding='utf-8').strip() if args.prompt_file else (args.prompt or '').strip()
-    except OSError as error:
+        prompt = read_utf8(args.prompt_file).strip() if args.prompt_file else (args.prompt or '').strip()
+    except (OSError, UnicodeError) as error:
         print(f'CHECK:    {error}')
         return 1
     if agent == 'codex' and args.rename and args.title:
