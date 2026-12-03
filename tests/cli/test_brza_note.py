@@ -1550,6 +1550,33 @@ class WorklogGateTest(NoteFixture):
         code, out = self.commit_now(status='done')
         self.assertEqual(code, 0, out)
 
+    def commit_at(self, author: str):
+        path = self.tree / self.PLAN
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.step = getattr(self, 'step', 0) + 1
+        path.write_text(self.plan_text(step=self.step))
+        git('add', self.PLAN, cwd=self.tree)
+        subprocess.run(['git', '-C', str(self.tree), 'commit', '-q', '-m', f'docs: passo {self.step}'], check=True,
+                       capture_output=True, env={**os.environ, 'GIT_AUTHOR_DATE': author, 'GIT_COMMITTER_DATE': author})
+
+    def test_an_afternoon_commit_is_the_same_day_in_sao_paulo_and_utc(self):
+        self.commit_at('2026-10-28T15:00:00-03:00')
+        for zone in ('UTC', 'America/Sao_Paulo'):
+            with patch.dict(os.environ, {'TZ': zone}):
+                self.assertEqual(GLOBALS['plan_commit_days'](self.tree, self.PLAN), ['2026-10-28'], zone)
+                self.assertIsNone(GLOBALS['worklog_gate'](self.tree, [self.PLAN]), zone)
+
+    def test_a_utc_dawn_commit_is_the_previous_day_in_sao_paulo(self):
+        self.commit_at('2026-10-28T01:30:00+00:00')
+        with patch.dict(os.environ, {'TZ': 'UTC'}):
+            self.assertEqual(GLOBALS['plan_commit_days'](self.tree, self.PLAN), ['2026-10-28'])
+            self.assertIsNone(GLOBALS['worklog_gate'](self.tree, [self.PLAN]))
+        with patch.dict(os.environ, {'TZ': 'America/Sao_Paulo'}):
+            self.assertEqual(GLOBALS['plan_commit_days'](self.tree, self.PLAN), ['2026-10-27'])
+            refusal = GLOBALS['worklog_gate'](self.tree, [self.PLAN])
+        self.assertIn('2026-10-27', refusal)
+        self.assertIn('dia virou', refusal)
+
     def test_a_commit_without_the_plan_is_not_gated(self):
         self.commit_plan('2026-10-27')
         (self.tree / 'work' / 'issues').mkdir(parents=True, exist_ok=True)
