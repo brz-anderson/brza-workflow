@@ -82,6 +82,15 @@ class PythonShTest(unittest.TestCase):
         out = self.run_sh("probe.py", "turn")
         self.assertEqual((out.returncode, out.stdout, out.stderr), (0, "", ""))
 
+    def test_a_script_outside_this_folder_is_refused(self):
+        outside = os.path.join(self.base, 'escaped.py')
+        with open(outside, 'w', encoding='utf-8') as handle:
+            handle.write('print("ESCAPED")\n')
+        out = self.run_sh('../escaped.py')
+        self.assertEqual(out.returncode, 2)
+        self.assertIn('nome desta pasta', out.stderr)
+        self.assertNotIn('ESCAPED', out.stdout)
+
     def test_without_the_script_it_says_the_usage(self):
         out = self.run_sh()
         self.assertEqual(out.returncode, 2)

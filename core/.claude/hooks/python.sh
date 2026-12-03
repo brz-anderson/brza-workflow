@@ -10,6 +10,13 @@
 
 script=$1
 [ -n "$script" ] || { echo "uso: python.sh <script.py> [argumentos]" >&2; exit 2; }
+# O script é um arquivo desta pasta, pelo nome, sem pasta.
+case $script in
+  ''|*[/\\]*|..|.*|*[!A-Za-z0-9._-]*)
+    echo "python.sh: o script tem que ser um nome desta pasta" >&2
+    exit 2
+    ;;
+esac
 shift
 
 if [ -n "$BRZA_PYTHON" ]; then
