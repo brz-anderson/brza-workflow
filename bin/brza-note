@@ -20,7 +20,10 @@
       do estado vigente. Worklog recebe sessions: e ## Custo da tarefa quando há CLAUDE_CODE_SESSION_ID ou, na ausência,
       GROK_SESSION_ID; cada commit com worklog grava um evento task antes do push, inclusive com --no-push e sem sessão
       (session_id null). --until HH:MM ou ISO fecha no começo do primeiro turno da tarefa seguinte, entre o marco
-      anterior da sessão e agora, e continua a exigir a sessão Claude.
+      anterior da sessão e agora, e continua a exigir a sessão Claude. A trava de worklog recusa, antes de tudo, o
+      -plan.md aberto (open, in_progress, in_review) dado nos caminhos que, sem linha de hoje no ## Worklogs, teve
+      commit num dia anterior depois da última linha (o dia virou sem worklog) ou passaria de 10 commits hoje; a saída é
+      o worklog de hoje e a linha dele no ## Worklogs no mesmo commit.
   brza-note plan-open <slug> --title <H1> --description <frase> [--workstream <nome>]
       reserva o número do plano novo no índice da norma: git fetch, o maior PLN de .brza/index.jsonl na
       <remote>/<branch> + 1, e a linha `created` (status open, phase interview) acrescentada ali, sem checkout. Push recusado por
@@ -109,6 +112,10 @@ MEMORY_PATHS = ('memory', '.claude/agent-memory')
 DATED = re.compile(r'\d{4}-\d{2}-\d{2}-')
 PRIORITIES = ('low', 'medium', 'high')
 OPEN_STATUSES = ('open', 'in_progress', 'in_review')
+# A trava de worklog (plans/README.md): o plano aberto não recebe commit num dia novo, depois de commits de um dia sem
+# a linha dele no `## Worklogs`, nem passa de PLAN_COMMITS_WITHOUT_WORKLOG commits no dia sem a linha de hoje
+PLAN_COMMITS_WITHOUT_WORKLOG = 10
+WORKLOGS_LINE = re.compile(r'^- (\d{4}-\d{2}-\d{2})\b', re.M)
 PRIORITY_ORDER = {'high': 0, 'medium': 1, 'low': 2}
 INDEX_PATH = '.brza/index.jsonl'
 INDEX_TRIES = 3
@@ -878,10 +885,62 @@ def write_task_event(event: dict, directory: Path, root: Path):
         out.write(json.dumps(event, ensure_ascii=False) + '\n')
 
 
+def worklogs_section(text: str) -> str:
+    """O corpo da seção `## Worklogs` do plano, até o próximo título de nível 1 ou 2; vazio sem ela."""
+    lines, inside = [], False
+    for line in text.split('\n'):
+        if inside and re.match(r'^#{1,2} ', line):
+            break
+        if inside:
+            lines.append(line)
+        elif line.strip() == '## Worklogs':
+            inside = True
+    return '\n'.join(lines)
+
+
+def plan_commit_days(root: Path, rel: str) -> list[str]:
+    """O dia (AAAA-MM-DD, no fuso da máquina) de cada commit que já tocou o plano, pela data de autor, que o rebase
+    não muda."""
+    out = runtime.git('log', '--format=%ad', '--date=format-local:%Y-%m-%d', '--', rel, cwd=root)
+    return [d for d in out.split() if d]
+
+
+def worklog_gate(root: Path, paths: list[str]) -> str | None:
+    """A recusa da trava de worklog, ou None. Vale para o `-plan.md` aberto entre os caminhos: sem a linha de hoje no
+    `## Worklogs`, conta os commits do plano depois do dia da última linha; um deles de dia anterior a hoje é o dia
+    que virou sem worklog, e os de hoje, com este, não passam de PLAN_COMMITS_WITHOUT_WORKLOG."""
+    day = today().isoformat()
+    for rel in paths:
+        if not PLAN_NOTE.fullmatch(rel) or not (root / rel).is_file():
+            continue
+        text = (root / rel).read_text(encoding='utf-8').replace('\r\n', '\n')
+        if parse_frontmatter(text).get('status') not in OPEN_STATUSES:
+            continue
+        logged = WORKLOGS_LINE.findall(worklogs_section(text))
+        last = max(logged) if logged else ''
+        if last >= day:
+            continue
+        pending = [d for d in plan_commit_days(root, rel) if d > last]
+        plan = PLAN_NOTE.fullmatch(rel).group(1)
+        fix = ('feche a tarefa antes: o worklog de hoje (`brza note new worklog <assunto>`), a linha dele no '
+               '`## Worklogs` do plano e os dois neste commit — a skill close-task')
+        if earlier := sorted(d for d in pending if d < day):
+            return (f'o {plan} recebeu commit em {earlier[-1]} sem a linha desse dia no `## Worklogs`, e o dia '
+                    f'virou; {fix}')
+        today_count = len(pending) + 1
+        if today_count > PLAN_COMMITS_WITHOUT_WORKLOG:
+            return (f'este seria o commit {today_count} do {plan} hoje sem a linha de hoje no `## Worklogs` (o teto é '
+                    f'{PLAN_COMMITS_WITHOUT_WORKLOG}); {fix}')
+    return None
+
+
 def commit(root: Path, paths: list[str], message: str, do_push: bool, until: str | None = None) -> int:
     branch = branch_of(root)
     if not branch or not branch.startswith(WORKSTREAM_PREFIX):
         print(f'recusado: {root} está em {branch or "detached"}, e a nota só se commita numa branch workstream/*')
+        return 1
+    if refusal := worklog_gate(root, paths):
+        print(f'recusado: {refusal}; nada foi commitado')
         return 1
     worklogs = requested_worklogs(root, paths)
     if worklogs:
@@ -1601,7 +1660,8 @@ def relative(ap: argparse.ArgumentParser, root: Path, raw: str) -> str:
     root, cwd = root.resolve(), Path.cwd().resolve()
     start = cwd if cwd.is_relative_to(root) else root
     try:
-        return str((start / raw).resolve().relative_to(root))
+        # Com `/` também no Windows: as regras casam `plans/…` e `work/…`, e o git aceita a barra
+        return (start / raw).resolve().relative_to(root).as_posix()
     except ValueError:
         ap.error(f'{raw} está fora da raiz das notas ({root})')
 
