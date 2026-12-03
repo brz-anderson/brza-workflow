@@ -682,6 +682,20 @@ class ByTaskTest(unittest.TestCase):
         self.assertEqual((t["turns"], t["cost_turns"]), (1, 1.0))  # o turno que termina depois do 1º task entra
         self.assertEqual([s["session_id"] for s in result["sessions"]], [SID])
 
+    def test_a_log_born_after_the_task_event_keeps_the_turns_before_its_first_task(self):
+        # A sessão 08919446 do Windows, num log nascido em 2026-12-03 às 11:15: o commit das 12:02:27 com --until
+        # 11:22 fechou 0 turnos, e o --pending logo depois disse "nada a fechar", porque o corte da R4.1 tirava tudo o
+        # que terminou antes do primeiro `task` do log, que era esse commit.
+        day = "2026-12-03"
+        rows = [tturn(at(end, day), duration, 1.0) for end, duration in
+                (("11:15:12", 1065), ("11:21:54", 370), ("11:24:05", 122), ("11:27:35", 208), ("11:40:03", 75),
+                 ("11:42:12", 105), ("11:59:29", 968))]
+        rows.append(task(at("12:02:27", day), [OPENING], "3616cf1", until="2026-12-03T11:22:00-03:00"))
+        t = by_worklog(self.summarize.aggregate_by_task(rows))[OPENING]
+        self.assertEqual((t["turns"], t["cost_turns"]), (2, 2.0))  # os que começam antes de 11:22
+        text = self.summarize.pending_text(rows, SID, now=self.summarize.parse_time(at("12:03:00", day)))
+        self.assertTrue(text.startswith("este commit fecha 5 turnos desde 11:22"), text)
+
     def test_the_audit_turn_stays_out(self):
         rows = [tturn("10:00:00", 60, 1.0), tturn("10:00:30", 20, 0.01, fact_audit=True), task("10:01:00", [OPENING], "a1")]
         t = by_worklog(self.measure(rows))[OPENING]

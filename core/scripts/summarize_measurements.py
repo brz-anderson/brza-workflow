@@ -563,6 +563,9 @@ def to_json_facts(facts):
 
 PAUSE_S = 1800  # a espera acima disto é pausa, e não tempo de quem pediu (PLN-012/R2.3)
 STALE_S = 2 * 3600  # a outra sessão do workstream parada há mais disto entra no aviso do --pending (R3.3)
+# O deploy do evento `task` no núcleo (4119ec1): o log com linha anterior a isto tem passado sem tarefa, que o corte da
+# R4.1 deixa de fora; o log que nasce depois, numa máquina nova, não tem, e o trabalho antes do 1º `task` é dele.
+TASK_EVENT_SINCE = "2026-11-09T12:53:59-03:00"
 NO_SESSION = "(sem sessão)"
 ADDITIVE = ("agent_s", "requester_s", "pause_s", "elapsed_s", "cost_turns", "cost_subagents", "cpu_self_s",
             "cpu_children_s", "run_cpu_s", "run_duration_s")
@@ -620,9 +623,13 @@ def task_segments(rows):
     """Os segmentos de cada sessão, na ordem dos marcos: `{"session_id", "workstream", "task", "worklogs", "start",
     "end", "rows"}`, com `start` e `end` os marcos que o cercam (ISO, ou None) e `rows` os turnos, subagentes e `run`
     dele. O segmento de depois do último marco, com `task` None, é o "sem tarefa"; o `task` sem sessão vira um segmento
-    sem linhas. Só contam as linhas que terminam a partir do primeiro evento `task` do log (R4.1)."""
+    sem linhas. Só contam as linhas que terminam a partir do primeiro evento `task` do log (R4.1), quando o log começa
+    antes do TASK_EVENT_SINCE; o que começa depois conta inteiro."""
     tasks = [r for r in rows if r.get("event") == "task" and row_end(r)]
     first = min((row_end(t) for t in tasks), default=None)
+    born = min((row_end(r) for r in rows if row_end(r)), default=None)
+    if born is not None and born >= parse_time(TASK_EVENT_SINCE):
+        first = None  # o log nasceu com o evento `task` já no ar: não há passado sem tarefa a cortar
     items = [r for r in rows if counts_for_task(r) and row_end(r) and (first is None or row_end(r) >= first)]
 
     order, marks = [], collections.defaultdict(list)  # sessão → [(marco, task)], em ordem
