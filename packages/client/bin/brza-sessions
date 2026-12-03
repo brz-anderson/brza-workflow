@@ -26,7 +26,9 @@ no recibo e o mesmo texto. wait observa a mailbox sem consumir/ack e exige remet
 recupera também mensagens já entregues ao chat e devolve events sem descartar perguntas/escalations.
 Sessão antiga sem Dispatch usa estado, updatedAt posterior ao envio e saída da fila como fallback.
 close de worker ativo pede worker_done e retorna closing; --force exige parada guardada confirmada e
-settlement antes de liberar. retained e resultados incertos jamais significam closed. O close legado
+settlement antes de liberar. retained e resultados incertos jamais significam closed. Depois do release, o
+terminal do agente que o Orca ainda lista como resíduo do Dispatch se fecha pelo handle; se não fechar, sai
+residual, com 75. O close legado
 mantém seus dois RPCs; --keep-open requer Dispatch. Claude é medido pelo hook, Codex pelo rollout só em
 tokens. O Grok lê o usage.json quando o arquivo existe; sem ele, sai unmeasured, como o Antigravity. O
 --checkout relativo parte da raiz do workspace.
@@ -706,6 +708,25 @@ def observe_worker(dispatch):
         return {'observation_error':str(error)}
 
 
+def close_residual_terminal(dispatch):
+    """O terminal do agente que o Orca ainda lista em `residualResources` depois do release: o worker de chat parado
+    sai com `already_released` e a aba fica (2026-12-03, Windows). Fecha só o `agentTerminalHandle` do próprio Dispatch;
+    o que não fechar volta em `residual`, e o close não se diz fechado."""
+    inspection = observe_worker(dispatch)
+    worker = (inspection.get('observation') or {}).get('worker') or {}
+    handle = worker.get('agentTerminalHandle')
+    own = [r.get('id') for r in worker.get('residualResources') or []
+           if r.get('kind') == 'terminal' and r.get('role') == 'agent' and handle and r.get('id') == handle]
+    done, left = [], []
+    for terminal in own:
+        try:
+            brza('terminal', 'close', '--terminal', terminal, '--tab')
+            done.append(terminal)
+        except BrzaError as error:
+            left.append({'terminal': terminal, 'error': str(error)})
+    return {**({'residual_closed': done} if done else {}), **({'residual': left} if left else {})}
+
+
 def close_command(args):
     rows = []; codes = []
     for chat in selected(args, include_released=True):
@@ -766,6 +787,12 @@ def close_command(args):
                     result.update(status=release_state or 'unknown', closed=closed, receipt=release)
                     code=0 if closed else 75 if release_state in ('release_unknown','release_pending') else 1
                     if closed:
+                        left = close_residual_terminal(dispatch)
+                        if left.get('residual_closed'):
+                            result['residual_closed'] = left['residual_closed']
+                        if left.get('residual'):
+                            result.update(status='residual', closed=False, **left); code = 75
+                    if result['closed']:
                         record('close', name=chat['name'], chat=chat['chat'])
             rows.append(result);codes.append(code)
         except BrzaError as error:

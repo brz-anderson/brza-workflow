@@ -1461,7 +1461,51 @@ class MeetingCommandsTest(unittest.TestCase):
             self.fail(args)
         with patch.dict(GLOBALS,{'brza':brza}):code,out=self.run_main('close','persona','--force','--json')
         self.assertEqual(code,0,out);self.assertTrue(json.loads(out)['closed'])
-        self.assertEqual([c[1] for c in self.orch_calls],['worker-show','worker-stop','worker-show','worker-release'])
+        self.assertEqual([c[1] for c in self.orch_calls],
+                         ['worker-show','worker-stop','worker-show','worker-release','worker-show'])
+
+    def residual_brza(self, close_fails=False):
+        """O worker de chat do caso manual de 2026-12-03: parado, o release diz already_released, e o terminal do
+        agente fica em residualResources."""
+        self.orch_calls = []
+        handle = 'structworker_probe'
+        def brza(*args):
+            self.orch_calls.append(args)
+            if args[1] == 'worker-show':
+                return {'dispatch': {'status': 'failed'},
+                        'worker': {'state': 'stopped', 'agentTerminalHandle': handle, 'residualResources': [
+                            {'kind': 'terminal', 'role': 'agent', 'id': handle},
+                            {'kind': 'terminal', 'role': 'setup', 'id': 'outro'}]}}
+            if args[1] == 'worker-release':
+                return {'state': 'already_released'}
+            if args[:2] == ('terminal', 'close'):
+                if close_fails:
+                    raise GLOBALS['BrzaError']('brza terminal close falhou: terminal_not_found')
+                return {'closed': True}
+            self.fail(args)
+        return patch.dict(GLOBALS, {'brza': brza})
+
+    def test_close_force_closes_the_agent_terminal_left_after_already_released(self):
+        self.mapped(dispatch='ctx_probe')
+        with self.residual_brza():
+            code, out = self.run_main('close', 'persona', '--force', '--json')
+        self.assertEqual(code, 0, out)
+        result = json.loads(out)
+        self.assertTrue(result['closed'])
+        self.assertEqual(result['residual_closed'], ['structworker_probe'])
+        closes = [c for c in self.orch_calls if c[:2] == ('terminal', 'close')]
+        self.assertEqual(closes, [('terminal', 'close', '--terminal', 'structworker_probe', '--tab')])  # só o do agente
+        self.assertIn('close', [e['event'] for e in self.read_map()])
+
+    def test_close_force_with_the_residual_terminal_still_open_is_not_closed(self):
+        self.mapped(dispatch='ctx_probe')
+        with self.residual_brza(close_fails=True):
+            code, out = self.run_main('close', 'persona', '--force', '--json')
+        self.assertEqual(code, 75, out)
+        result = json.loads(out)
+        self.assertEqual((result['status'], result['closed']), ('residual', False))
+        self.assertEqual(result['residual'][0]['terminal'], 'structworker_probe')
+        self.assertNotIn('close', [e['event'] for e in self.read_map()])
 
     def test_close_force_stop_unknown_cli_failure_preserves_receipt_and_inspects(self):
         self.mapped(dispatch='ctx_probe',state='working');calls=[]
