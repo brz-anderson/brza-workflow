@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -373,6 +373,21 @@ class CommandTest(unittest.TestCase):
                           'checkout': str(self.workspace), 'renamed': False})
         self.assertRegex(event['at'], r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}$')
         self.assertEqual(launch[launch.index('--agent') + 1], 'claude')
+
+    def test_an_accented_prompt_file_reaches_the_spec_whole(self):
+        prompt = self.config / 'tarefa.md'
+        text = 'Ação no núcleo, ç 😀'
+        prompt.write_bytes((text + '\n').encode('utf-8'))
+        with patch.dict(os.environ, {'ORCA_TERMINAL_HANDLE': 'term-test'}):
+            code, out = self.run_main('correcao', '--agent', 'grok', '--prompt-file', str(prompt),
+                                      '--title', 'Ação no núcleo, ç')
+        self.assertEqual(code, 0, out)
+        spec = self.launches[-1][self.launches[-1].index('--spec') + 1]
+        self.assertTrue(spec.startswith(text))
+        self.assertNotIn('nÃºcleo', spec)
+        self.assertNotIn('Ã§', spec)
+        self.assertEqual(self.calls('agentSession.rename')[-1]['name'], 'Ação no núcleo, ç')
+        self.assertEqual(self.read_map()[-1]['title'], 'Ação no núcleo, ç')
 
     def test_non_claude_launch_passes_agent_prompt_checkout_and_title_without_claude_checks(self):
         def forbidden(*args):
@@ -937,9 +952,12 @@ class CloudPortTest(unittest.TestCase):
             'if key in sys.argv:\n'
             '    raise SystemExit("a chave foi para o argv")\n'
             'path = Path(os.environ["BRZA_CAPTURE"])\n'
-            'seen = json.loads(path.read_text())\n'
+            'seen = json.loads(path.read_text(encoding="utf-8"))\n'
             'seen.append(sys.argv)\n'
-            'path.write_text(json.dumps(seen))\n'
+            'path.write_text(json.dumps(seen), encoding="utf-8")\n'
+            'chat = Path(os.environ["HOME"]) / ".config" / "cursor" / "chats" / "bucket" / "sess-1"\n'
+            'chat.mkdir(parents=True, exist_ok=True)\n'
+            '(chat / "agent.json").write_text("agent", encoding="utf-8")\n'
             'print(json.dumps({"session_id": "sess-1", "result": "ok"}))\n'
         )
         agent.chmod(0o755)
@@ -1002,9 +1020,12 @@ class CloudPortTest(unittest.TestCase):
             'auth.write_text("credencial-local")\n'
             '(home / ".cursor" / "auth.json").write_text("credencial-local")\n'
             'path = Path(os.environ["BRZA_CAPTURE"])\n'
-            'seen = json.loads(path.read_text())\n'
+            'seen = json.loads(path.read_text(encoding="utf-8"))\n'
             'seen.append(sys.argv)\n'
-            'path.write_text(json.dumps(seen))\n'
+            'path.write_text(json.dumps(seen), encoding="utf-8")\n'
+            'chat = home / ".config" / "cursor" / "chats" / "bucket" / "sess-1"\n'
+            'chat.mkdir(parents=True, exist_ok=True)\n'
+            '(chat / "agent.json").write_text("agent", encoding="utf-8")\n'
             'if os.environ.get("BRZA_FAKE_FAIL") == "1":\n'
             '    print(json.dumps({"is_error": True, "result": "falhou", "session_id": "sess-1"}))\n'
             '    raise SystemExit(1)\n'
@@ -1697,3 +1718,95 @@ class MeetingCommandsTest(unittest.TestCase):
         with patch.dict(GLOBALS,{'brza':brza}):code,out=self.run_main('wait','persona','--timeout','0','--json')
         self.assertEqual(code,75,out);result=json.loads(out)
         self.assertIn(event,result['events']);self.assertIn('inspeção indisponível',result['pending'][0]['lifecycle_error'])
+
+
+TITLE_TEXT = 'Ação no núcleo, ç 😀'
+
+TITLE_DRIVER = r'''
+import os, runpy, sys
+from pathlib import Path
+os.environ["BRZA_REGISTRY"] = "/nonexistent/brza/workspaces.toml"
+mod = runpy.run_path(os.environ["SESSIONS"], run_name="brza_sessions_under_test")
+g = mod["main"].__globals__
+g["configure_stdio"]()
+text = g["read_utf8"](Path(os.environ["PROMPT"])).strip()
+g["SESSION_MAP"] = Path(os.environ["MAP"])
+g["record"]("open", name="nucleo", title=text, chat="c1", checkout=os.environ["WS"])
+sys.argv = [
+    "brza-sessions", "nucleo", "--agent", "grok", "--dry-run",
+    "--prompt-file", os.environ["PROMPT"], "--checkout", os.environ["WS"],
+]
+code = mod["main"]()
+sys.stdout.write("CODE %s\n" % code)
+sys.stdout.write(text)
+'''
+
+
+class TitleEncodingTest(unittest.TestCase):
+    def test_prompt_file_and_stdio_stay_utf8_under_cp1252_io(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        prompt = root / 'tarefa.md'
+        prompt.write_bytes((TITLE_TEXT + '\n').encode('utf-8'))
+        recorded = root / 'sessions.jsonl'
+        env = os.environ.copy()
+        env.update({
+            'LC_ALL': 'C',
+            'LANG': 'C',
+            'LC_CTYPE': 'C',
+            'PYTHONIOENCODING': 'cp1252',
+            'PYTHONUTF8': '0',
+            'SESSIONS': str(Path(__file__).resolve().parent.parent.parent / 'packages' / 'client' / 'bin' / 'brza-sessions'),
+            'PROMPT': str(prompt),
+            'MAP': str(recorded),
+            'WS': str(root),
+            'HOME': str(root),
+            'ORCA_USER_DATA_PATH': str(root / 'user-data'),
+            'BRZA_REGISTRY': '/nonexistent/brza/workspaces.toml',
+        })
+        for name in ('CURSOR_CONVERSATION_ID', 'BRZA_CLOUD_ORPHAN_TTL', 'BRZA_CURSOR_API_KEY', 'CURSOR_API_KEY'):
+            env.pop(name, None)
+        proc = subprocess.run(
+            [sys.executable, '-c', TITLE_DRIVER], env=env, cwd=root,
+            capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode('utf-8', 'replace'))
+        out = proc.stdout.decode('utf-8')
+        self.assertIn('CODE 0', out)
+        self.assertIn('com prompt', out)
+        self.assertIn(TITLE_TEXT, out)
+        self.assertNotIn('nÃºcleo', out)
+        self.assertNotIn('Ã§', out)
+        row = json.loads(recorded.read_text(encoding='utf-8'))
+        self.assertEqual(row['title'], TITLE_TEXT)
+        self.assertEqual(recorded.read_bytes().decode('utf-8').count(TITLE_TEXT), 1)
+
+    def test_a_stored_mojibake_title_is_left_as_stored(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / 'sessions.jsonl'
+        title = 'Mudar o nÃºcleo comum'
+        path.write_text(json.dumps({
+            'event': 'open', 'chat': 'c1', 'name': 'nucleo', 'title': title,
+        }, ensure_ascii=False) + '\n', encoding='utf-8')
+        before = path.read_bytes()
+        with patch.dict(GLOBALS, {'SESSION_MAP': path}):
+            got = SESSIONS['session_map']()['c1']['title']
+        self.assertEqual(got, title)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_cloud_list_refuses_a_bad_ttl_on_one_line(self):
+        err = io.StringIO()
+        out = io.StringIO()
+        with patch.dict(os.environ, {'BRZA_CLOUD_ORPHAN_TTL': 'abc'}), \
+                patch.object(sys, 'argv', ['brza-sessions', '--runtime', 'cloud', 'list']), \
+                redirect_stdout(out), redirect_stderr(err):
+            code = SESSIONS['main']()
+        text = out.getvalue().strip()
+        self.assertEqual(code, 1)
+        self.assertNotIn('\n', text)
+        self.assertIn('CHECK:', text)
+        self.assertIn('1 hora', text)
+        self.assertNotIn('Traceback', out.getvalue())
+        self.assertNotIn('Traceback', err.getvalue())
+        self.assertEqual(err.getvalue(), '')
