@@ -35,6 +35,28 @@ def fake_workspace(case: unittest.TestCase):
     return root
 
 
+class SessionMapEncodingTest(unittest.TestCase):
+    """O mapa de sessões é UTF-8 em qualquer sistema: no Windows, o padrão era o cp1252, e o `brza note commit` com
+    PYTHONUTF8=1 caía no primeiro acento do mapa."""
+
+    def test_the_map_is_written_and_read_in_utf8(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / '.sessions' / 'sessions.jsonl'
+        with patch.dict(GLOBALS, {'SESSION_MAP': path}):
+            SESSIONS['record']('open', chat='c1', name='pln-042-ação', title='Revisão → fechamento')
+            self.assertEqual(SESSIONS['session_map']()['c1']['title'], 'Revisão → fechamento')
+        self.assertIn('Revisão → fechamento'.encode('utf-8'), path.read_bytes())
+
+    def test_an_old_map_out_of_utf8_still_reads(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / 'sessions.jsonl'
+        path.write_bytes('{"event": "open", "chat": "c1", "name": "revisão"}\n'.encode('cp1252'))
+        with patch.dict(GLOBALS, {'SESSION_MAP': path}):
+            self.assertIn('c1', SESSIONS['session_map']())
+
+
 class RunningTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

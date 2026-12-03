@@ -34,7 +34,6 @@ Saídas: 0 feito ou closing; 1 erro/recusa; 75 pending/unknown/timeout. O --wait
 contrato legado: erro 1 se o id do provedor ou o nome não aparecer no prazo.
 """
 import argparse
-import fcntl
 import hashlib
 import importlib.util
 import io
@@ -51,7 +50,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'bin'))  # o brza_runtime mora no bin/ do brza-workflow
 from brza_runtime import (WORKSPACE, BrzaError, NoWorkspace, brza, brza_root, canonicalize, git,  # noqa: E402,F401
-                          require_workspace, rpc, send_to_chat, user_data, mutation, new_operation)
+                          lock_exclusive, require_workspace, rpc, send_to_chat, user_data, mutation, new_operation)
 from agent_runtime import MissingCapability, require_capability, select_runtime  # noqa: E402
 from cloud_runtime import CloudRuntime, open_argv  # noqa: E402
 
@@ -71,7 +70,7 @@ def record(event: str, **fields):
         require_workspace()
     SESSION_MAP.parent.mkdir(parents=True, exist_ok=True)
     row = {'event': event, 'at': datetime.now().astimezone().isoformat(timespec='milliseconds'), **fields}
-    with SESSION_MAP.open('a') as f:
+    with SESSION_MAP.open('a', encoding='utf-8') as f:
         f.write(json.dumps(row, ensure_ascii=False) + '\n')
 
 
@@ -81,7 +80,7 @@ def session_map() -> dict[str, dict]:
     if SESSION_MAP is None:
         return entries
     try:
-        lines = SESSION_MAP.read_text().splitlines()
+        lines = SESSION_MAP.read_text(encoding='utf-8', errors='replace').splitlines()
     except OSError:
         return entries
     for line in lines:
@@ -146,7 +145,7 @@ def running(name: str) -> bool:
     for config in config_dirs():
         for file in (config / 'sessions').glob('*.json'):
             try:
-                data = json.loads(file.read_text())
+                data = json.loads(file.read_text(encoding='utf-8'))
                 pid = int(data.get('pid') or file.stem)
             except (OSError, ValueError):
                 continue
@@ -449,7 +448,7 @@ def send_command(args):
             raise BrzaError('use send <nome> <texto>, ou nomes/--prefix com --text/--file')
         args.names, text = args.names[:1], args.names[1]
     else:
-        text = args.file.read_text() if args.file else args.text
+        text = args.file.read_text(encoding='utf-8') if args.file else args.text
     targets = selected(args)
     if args.operation and len(targets) != 1:
         raise BrzaError('--operation exige exatamente um nome')
@@ -495,7 +494,7 @@ def marker_present(markers):
         except re.error as error:
             raise BrzaError(f'--marker inválido: {error}') from None
         try:
-            if expression.search(Path(path).read_text()) is None:
+            if expression.search(Path(path).read_text(encoding='utf-8', errors='replace')) is None:
                 return False
         except FileNotFoundError:
             return False
@@ -973,13 +972,13 @@ def launch_worker(name,agent,checkout,prompt,model=None,effort=None):
     if SESSION_MAP is None:require_workspace()
     SESSION_MAP.parent.mkdir(parents=True,exist_ok=True)
     with (SESSION_MAP.parent/'.open.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
+        lock_exclusive(lock)
         if mapped_and_open(name):
             raise AlreadyRunning(name)
         recovery=SESSION_MAP.parent/('pending-'+hashlib.sha256(name.encode()).hexdigest()+'.json')
         if recovery.exists():
             raise BrzaError(f'abertura anterior de {name} sem conclusão; confira {recovery} antes de repetir')
-        recovery.write_text(json.dumps({'name':name,'operation':operation,'coordinator':identity,'checkout':str(checkout)},ensure_ascii=False))
+        recovery.write_text(json.dumps({'name':name,'operation':operation,'coordinator':identity,'checkout':str(checkout)},ensure_ascii=False), encoding='utf-8')
         args=['orchestration','worker-start','--agent',agent,'--worktree',f'path:{checkout}','--spec',spec,'--from',identity]
         if model:args+=['--model',model]
         if effort:args+=['--effort',effort]
@@ -987,9 +986,9 @@ def launch_worker(name,agent,checkout,prompt,model=None,effort=None):
             result=brza(*args)
         except BrzaError as error:
             recovery.write_text(json.dumps({'name':name,'operation':operation,'argv':args,
-                                           'error':str(error),'receipt':error.body},ensure_ascii=False))
+                                           'error':str(error),'receipt':error.body},ensure_ascii=False),encoding='utf-8')
             raise BrzaError(f'{error}; não relance: confira {recovery}',body=error.body) from None
-        recovery.write_text(json.dumps({'name':name,'operation':operation,'receipt':result},ensure_ascii=False))
+        recovery.write_text(json.dumps({'name':name,'operation':operation,'receipt':result},ensure_ascii=False),encoding='utf-8')
         dispatch=result.get('dispatchId')
         if not dispatch:
             raise BrzaError('worker-start não devolveu Dispatch; confira o recibo antes de repetir: '+json.dumps(result))
@@ -1182,7 +1181,7 @@ def main():
         print(f'recusado: {e}')
         return 1
     try:
-        prompt = args.prompt_file.read_text().strip() if args.prompt_file else (args.prompt or '').strip()
+        prompt = args.prompt_file.read_text(encoding='utf-8').strip() if args.prompt_file else (args.prompt or '').strip()
     except OSError as error:
         print(f'CHECK:    {error}')
         return 1

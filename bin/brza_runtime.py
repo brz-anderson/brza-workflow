@@ -13,6 +13,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -86,32 +87,95 @@ def brza(*args):
     return out['result']
 
 
+def lock_exclusive(file) -> None:
+    """Espera a trava exclusiva do arquivo aberto, que dura até ele fechar. No POSIX, o `flock`; no Windows, onde não há
+    `fcntl`, o `msvcrt.locking` no primeiro byte, repetido enquanto outro processo a segura (cada tentativa do
+    `LK_LOCK` espera uns 10 s antes de desistir)."""
+    try:
+        import fcntl
+    except ImportError:
+        import msvcrt
+        file.seek(0)
+        while True:
+            try:
+                msvcrt.locking(file.fileno(), msvcrt.LK_LOCK, 1)
+                return
+            except OSError:
+                continue
+    fcntl.flock(file, fcntl.LOCK_EX)
+
+
+def read_line(read) -> bytes:
+    """Lê com `read` até a primeira quebra de linha ou o fim."""
+    buffer = b''
+    while b'\n' not in buffer:
+        chunk = read(65536)
+        if not chunk:
+            break
+        buffer += chunk
+    return buffer
+
+
+def exchange_unix(endpoint: str, payload: bytes, timeout: float) -> bytes:
+    """Uma ida e volta pelo socket unix do runtime."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(timeout)
+        s.connect(endpoint)
+        s.sendall(payload)
+        return read_line(s.recv)
+
+
+def exchange_pipe(endpoint: str, payload: bytes, timeout: float) -> bytes:
+    """Uma ida e volta pelo named-pipe do runtime, no Windows. O arquivo do pipe não tem timeout: a troca roda numa
+    thread, e a espera acima de `timeout` vira TimeoutError (a thread, daemon, morre com o processo)."""
+    done: dict = {}
+
+    def talk():
+        try:
+            with open(endpoint, 'r+b', buffering=0) as pipe:
+                pipe.write(payload)
+                done['buffer'] = read_line(pipe.read)
+        except OSError as e:
+            done['error'] = e
+
+    worker = threading.Thread(target=talk, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise TimeoutError(f'sem resposta em {timeout:g} s')
+    if 'error' in done:
+        raise done['error']
+    return done['buffer']
+
+
+# O transporte do runtime, na ordem de preferência, e a troca de cada um
+TRANSPORTS = ('unix', 'named-pipe')
+EXCHANGES = {'unix': exchange_unix, 'named-pipe': exchange_pipe}
+
+
 def rpc(method, params=None, timeout: float = 10.0):
     """Chama um método do runtime pelo socket local, como o CLI faz; o CLI não expõe as configurações.
 
     O `agentSession.send` leva o chat do agente que chama (o ORCA_AGENT_SESSION_ID): é o que o faz chegar ao chat de
     destino como tarefa do coordenador, e não como a mensagem da pessoa."""
     try:
-        meta = json.loads(runtime_file().read_text())
-        endpoint = next(t['endpoint'] for t in meta['transports'] if t['kind'] == 'unix')
-    except (OSError, ValueError, KeyError, StopIteration) as e:
+        meta = json.loads(runtime_file().read_text(encoding='utf-8'))
+        kinds = {t['kind']: t['endpoint'] for t in meta['transports']}
+    except (OSError, ValueError, KeyError, TypeError) as e:
         raise BrzaError(f'não li o runtime em {runtime_file()} ({e})') from None
+    # O macOS dá o socket `unix`; o Windows, o `named-pipe` (\\.\pipe\…), com o mesmo enquadramento: uma linha JSON
+    # por pedido e uma por resposta
+    kind = next((k for k in TRANSPORTS if k in kinds), None)
+    if kind is None:
+        raise BrzaError(f'não li o runtime em {runtime_file()} (nenhum transporte {" nem ".join(TRANSPORTS)}: '
+                        f'{", ".join(sorted(kinds)) or "nenhum"})')
     request = {'id': str(uuid.uuid4()), 'authToken': meta['authToken'], 'method': method, 'params': params}
     if method == 'agentSession.send' and (chat := os.environ.get('ORCA_AGENT_SESSION_ID', '').strip()):
         # o CLI do app diz isso no launch; sem o chat de origem, o app mostra a mensagem como a da pessoa
         request['orchestrationCompatibilityEvidence'] = {'agentSessionId': chat}
     try:
-        with socket.socket(socket.AF_UNIX) as s:
-            s.settimeout(timeout)
-            s.connect(endpoint)
-            s.sendall((json.dumps(request) + '\n').encode())
-            buffer = b''
-            while b'\n' not in buffer:
-                chunk = s.recv(65536)
-                if not chunk:
-                    break
-                buffer += chunk
-    except OSError as e:
+        buffer = EXCHANGES[kind](kinds[kind], (json.dumps(request) + '\n').encode(), timeout)
+    except (OSError, TimeoutError) as e:
         raise BrzaError(f'{method}: o runtime não respondeu ({e})') from None
     try:
         out = json.loads(buffer.split(b'\n')[0])

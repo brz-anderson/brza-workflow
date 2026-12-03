@@ -1137,7 +1137,18 @@ def print_by_execution(executions):
               f"tokens={format_metric(row['tokens'])} ({row['tokens_origin']})")
 
 
+def utf8_output():
+    """A saída em UTF-8 também no Windows, onde o console é cp1252 sem o PYTHONUTF8=1 e o primeiro caractere fora dele
+    derrubava o resumo, também no `--by-task --pending` do close-task."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
 def main():
+    utf8_output()
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--dir", default=DEFAULT_DIR, help="diretório com o log")
     parser.add_argument("--since", default="", help="data mínima, AAAA-MM-DD")
