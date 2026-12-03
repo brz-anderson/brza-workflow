@@ -117,7 +117,9 @@ class DoctorTest(unittest.TestCase):
                                        'git_ident': lambda kind: self.ident,
                                        'git_config_email': lambda: self.config_email,
                                        'python_answers': lambda command: self.answers.get(command, True),
-                                       'which': lambda name: self.pnpm if name == 'pnpm' else None})):
+                                       'which': lambda name: self.pnpm if name == 'pnpm' else None}),
+                  # os links da suíte são os simbólicos do Mac; no Windows o brza install escreve o sh com a marca
+                  patch.dict(GLOBALS['link_state'].__globals__, {'WINDOWS': False})):
             p.start()
             self.addCleanup(p.stop)
         os.environ.pop('BRZA_PYTHON', None)  # a da máquina que roda a suíte não entra; o patch.dict a devolve
