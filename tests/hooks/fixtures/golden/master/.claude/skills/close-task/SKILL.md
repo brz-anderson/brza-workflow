@@ -59,8 +59,10 @@ não se aplica: o commit sai sem carimbo de sessão.
 
 ## 4. O pendente
 
-- **Com plano:** o `Retomar`, a primeira linha abaixo do H1 do `PLN-NNN-plan.md`, diz de onde a próxima sessão parte. O
-  `## Worklogs` ganha a linha com a data, os IDs e o link do worklog. A forma está no `plans/README.md`.
+- **Com plano:** o `Retomar`, a primeira linha abaixo do H1 do `PLN-NNN-plan.md`, diz de onde a próxima sessão parte:
+  até 3 linhas, só estado — onde parou, o próximo passo, os executores abertos, o que aguarda Anderson —, reescrito
+  no lugar, nunca empilhado. O que a tarefa fez vai ao worklog, e não ao `Retomar`. O `## Worklogs` ganha a linha com a
+  data, os IDs e o link do worklog. A forma está no `plans/README.md`.
 - **Sem plano:** o pendente vira issue em `work/issues/`, ou linha no `Retomar` do plano dono.
 - **Os fatos a conferir:** `python3 scripts/fact_outcome.py --pending` lista os fatos `inferido`, abaixo de 80 e os
   custos do workstream sem desfecho. O que a sonda, a rodada ou a execução da tarefa respondeu vai ao
@@ -80,7 +82,8 @@ brza note commit <caminhos> -m "docs: <o que a tarefa fechou>"
 Os caminhos são o worklog, o plano ou a issue, e a memória. O comando atualiza o `refs:` dos worklogs pedidos, carimba
 neles o `sessions:` com a sessão, escreve a `## Custo da tarefa` e grava o marco da tarefa na medição; recusa a
 `master`, roda o checador antes e dá o push. Se o checador barrar, corrija e rode de novo; o
-`notes-checker` explica o erro.
+`notes-checker` explica o erro. Também recusa o plano aberto sem a linha de hoje no `## Worklogs`, depois de um dia com
+commits sem a linha ou passados 10 commits no dia: o worklog de hoje e a linha dele vão no mesmo commit do plano.
 
 **As tarefas mais antigas, quando o passo 2 achou mais de uma**, fecham antes, uma a uma, cada uma com
 `--until <HH:MM>` (ou a hora ISO): o marco vai à hora dada, e os turnos depois dela ficam para o commit seguinte; o

@@ -105,8 +105,8 @@ commit`, sem PR, com a identidade do `brz-anderson`.
    outra sessão, entra no plano sem perguntar de novo. Só a nota de `work/decisions/` passa pela confirmação de Anderson,
    na sessão que a grava.
 
-Quando gravar está em cada operação: a rodada ao fechar, a evidência com o commit que fecha os passos, e o worklog da
-sessão, a linha dele no `## Worklogs`, o `Retomar` e o `phase` no fim da sessão.
+Quando gravar está em cada operação: a rodada ao fechar, a evidência com o commit que fecha os passos, o `Retomar` em
+todo commit do plano, e o worklog do dia, a linha dele no `## Worklogs` e o `phase` ao fechar a tarefa.
 
 ## O nome, a pasta e os IDs
 

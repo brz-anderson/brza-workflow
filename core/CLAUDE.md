@@ -98,7 +98,9 @@ O `.claude/hooks/measure.py`, ligado no `settings.json`, grava uma linha JSON po
 - **Onde grava:** sempre no `.measurements/` daqui, também nas sessões do `{{code.name}}`. O comando acha o script pela
   `BRZA_WORKSPACE` antes da `CLAUDE_PROJECT_DIR`, que no `{{code.name}}` apontaria para lá.
 - **Sem bloquear:** o `|| true` impede que um script ausente barre a sessão.
-- **Python:** o da `BRZA_PYTHON`, ou `python3` sem ela.
+- **Python:** o comando roda o script pelo `.claude/hooks/python.sh`, que usa a `BRZA_PYTHON`; sem ela, o `python3`
+  que responde, e senão o `python` — no Windows, o `python3` do PATH costuma ser o atalho da Microsoft Store. Com o
+  pacote `client`, o `brza doctor` acusa o Python dos hooks que não responde e o `.measurements/` que falta.
 - **Precisão:** a saída de tokens fica subcontada, porque o transcript guarda a contagem do início de cada mensagem.
   Entrada e cache valem, e são eles que pesam no custo.
 - **Resumo:** `python3 scripts/summarize_measurements.py`, `--by-workstream` para o aprendizado por workstream e dia,

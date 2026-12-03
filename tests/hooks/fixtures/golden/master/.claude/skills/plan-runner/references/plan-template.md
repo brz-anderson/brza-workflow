@@ -61,11 +61,13 @@
 
 # PLN-NNN: Título que enuncia o resultado
 
-- **Retomar:** uma linha — onde parou e qual é o próximo passo
+- **Retomar:** até 3 linhas, só estado — onde parou, o próximo passo, os executores abertos, o que aguarda Anderson
 - **Dividido:** [PLN-NNN — Entrevista](PLN-NNN-interview.md) · [PLN-NNN — Desenho](PLN-NNN-design.md)
 
-> **`Retomar` é a primeira linha abaixo do H1**, reescrito no lugar a cada sessão, nunca empilhado. O histórico é do
-> `## Worklogs`. **`Dividido`** só existe quando há `-interview` ou `-design`.
+> **`Retomar` é a primeira linha abaixo do H1**, reescrito no lugar a cada commit do plano, nunca empilhado: diz o estado
+> de agora, e não o que aconteceu. O histórico e a rodada da fase de execução vão ao worklog do dia, que o `## Worklogs`
+> aponta. O checador barra o `Retomar` acima de 400 caracteres ou com mais de um carimbo de data ou hora em negrito.
+> **`Dividido`** só existe quando há `-interview` ou `-design`.
 >
 > **Plano parado no Desenho** — a proposta que espera decisão — fica com `phase: design` e
 > `ready: não — aguarda decisão de Anderson sobre D2`. Não há fase própria para isso.

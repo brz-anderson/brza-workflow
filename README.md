@@ -25,7 +25,10 @@ ou `{{author.email}}`, e o valor vem do `.brza/workspace.toml` do workspace.
 
 - **git**, com um remote para o workspace, se ele for sincronizar.
 - **Python 3.10 ou mais** para o CLI e os testes dele. Os hooks e o `brza_root` rodam também no 3.9 do macOS, porque o
-  Claude Code os chama com o `python3` que o PATH der.
+  `.claude/hooks/python.sh` os chama com a `BRZA_PYTHON` ou, sem ela, com o `python3` ou o `python` que responder.
+- **No Windows**, o Git Bash, e a `BRZA_PYTHON` com o caminho do Python quando o `python3` do PATH é o atalho da
+  Microsoft Store. O `brza install --all` escreve em `~/.local/bin` um sh no lugar de cada link e liga o `brza`, o
+  despacho do `brza <sub>`, que no macOS é o CLI do app.
 - **Claude Code**. O `CLAUDE.md` do núcleo abre com `@AGENTS.md`, para a norma carregar sem configuração de usuário.
 
 ## Instalar, uma vez por máquina
