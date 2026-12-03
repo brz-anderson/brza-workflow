@@ -6,6 +6,7 @@ O app ainda usa os nomes do Orca por dentro: o arquivo de runtime é `orca-runti
 do BrzA Studio instalado em /Applications.
 """
 
+import errno
 import hashlib
 import json
 import os
@@ -129,23 +130,55 @@ def exchange_unix(endpoint: str, payload: bytes, timeout: float) -> bytes:
         return read_line(s.recv)
 
 
+# O endpoint que o BrzA Studio grava: `\\.\pipe\orca-<pid>-<sufixo>`, um segmento só. Outro caminho é arquivo, e o
+# pedido (com o authToken) não pode ir para ele.
+PIPE_ENDPOINT = re.compile(r'\A\\\\[.?]\\pipe\\[^\\/\r\n]+\Z')
+
+
+def write_all(pipe, payload: bytes) -> None:
+    """Escreve o pedido inteiro. Um `write` de pipe pode devolver só uma parte."""
+    view = memoryview(payload)
+    while view:
+        written = pipe.write(view)
+        if not isinstance(written, int) or written <= 0:
+            raise OSError('o named-pipe não aceitou a escrita')
+        view = view[written:]
+
+
 def exchange_pipe(endpoint: str, payload: bytes, timeout: float) -> bytes:
     """Uma ida e volta pelo named-pipe do runtime, no Windows. O arquivo do pipe não tem timeout: a troca roda numa
-    thread, e a espera acima de `timeout` vira TimeoutError (a thread, daemon, morre com o processo)."""
+    thread, e a espera acima de `timeout` fecha o pipe e vira TimeoutError."""
+    if PIPE_ENDPOINT.fullmatch(endpoint) is None:
+        raise OSError(errno.EINVAL, 'o named-pipe precisa ser \\\\.\\pipe\\<nome>')
     done: dict = {}
 
     def talk():
+        pipe = None
         try:
-            with open(endpoint, 'r+b', buffering=0) as pipe:
-                pipe.write(payload)
-                done['buffer'] = read_line(pipe.read)
+            pipe = open(endpoint, 'r+b', buffering=0)
+            done['pipe'] = pipe
+            write_all(pipe, payload)
+            done['buffer'] = read_line(pipe.read)
         except OSError as e:
             done['error'] = e
+        finally:
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
 
     worker = threading.Thread(target=talk, daemon=True)
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
+        pipe = done.get('pipe')
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+        worker.join(0.2)
         raise TimeoutError(f'sem resposta em {timeout:g} s')
     if 'error' in done:
         raise done['error']

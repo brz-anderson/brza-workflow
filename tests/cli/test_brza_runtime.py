@@ -2,6 +2,7 @@
 
     python3 -m unittest discover -s tests/cli
 """
+import errno
 import hashlib
 import io
 import json
@@ -165,6 +166,64 @@ class RpcNamedPipeTest(unittest.TestCase):
         with patch.object(runtime, 'open', lambda path, mode, buffering: pipe, create=True):
             self.assertEqual(runtime.exchange_pipe(r'\\.\pipe\x', b'{"id": 1}\n', 5), b'{"ok": true}\n{"depois": 1}\n')
         self.assertEqual(pipe.sent, b'{"id": 1}\n')
+
+    def test_a_short_write_is_retried_until_the_payload_is_out(self):
+        payload = b'{"authToken":"segredo","method":"agentSession.send"}\n'
+
+        class Short:
+            def __init__(self):
+                self.sent = b''
+                self.buf = io.BytesIO(b'{"ok": true, "result": 1}\n')
+
+            def write(self, data):
+                chunk = bytes(data[:1])
+                self.sent += chunk
+                return 1
+
+            def read(self, size=-1):
+                return self.buf.read(size)
+
+            def close(self):
+                pass
+
+        pipe = Short()
+        with patch.object(runtime, 'open', lambda path, mode, buffering: pipe, create=True):
+            self.assertEqual(runtime.exchange_pipe(r'\\.\pipe\orca-7-rt', payload, 5), b'{"ok": true, "result": 1}\n')
+        self.assertEqual(pipe.sent, payload)
+
+    def test_a_file_path_is_refused_and_the_file_keeps_its_bytes(self):
+        sink = self.dir / 'sink'
+        original = b'CONTEUDO-ORIGINAL'
+        sink.write_bytes(original)
+        with self.assertRaises(OSError) as caught:
+            runtime.exchange_pipe(str(sink), b'{"authToken":"segredo"}\n', 1)
+        self.assertEqual(caught.exception.errno, errno.EINVAL)
+        self.assertEqual(sink.read_bytes(), original)
+        with self.assertRaises(OSError) as caught:
+            runtime.exchange_pipe(r'\\.\pipe\orca-99-rt', b'{}\n', 1)
+        self.assertNotEqual(caught.exception.errno, errno.EINVAL)
+
+    def test_a_timeout_closes_the_pipe(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        closed = []
+
+        class Held:
+            def write(self, data):
+                return len(bytes(data))
+
+            def read(self, size=-1):
+                release.wait(5)
+                return b''
+
+            def close(self):
+                closed.append(True)
+                release.set()
+
+        with patch.object(runtime, 'open', lambda path, mode, buffering: Held(), create=True):
+            with self.assertRaises(TimeoutError):
+                runtime.exchange_pipe(r'\\.\pipe\orca-7-rt', b'{}\n', 0.2)
+        self.assertTrue(closed)
 
     def test_a_silent_pipe_times_out(self):
         release = threading.Event()
