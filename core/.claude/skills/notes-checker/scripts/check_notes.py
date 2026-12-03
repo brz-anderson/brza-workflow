@@ -113,7 +113,8 @@ def walk(base, zone):
         for name in sorted(names):
             if not name.startswith("."):
                 full = os.path.join(dirpath, name)
-                yield os.path.relpath(full, base), full
+                # O caminho relativo é sempre com `/`, também no Windows: as regras casam `plans/…`, `work/…`
+                yield os.path.relpath(full, base).replace(os.sep, "/"), full
 
 
 def files(root):
