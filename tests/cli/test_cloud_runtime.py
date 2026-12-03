@@ -1517,6 +1517,11 @@ class CloudRuntimeTest(unittest.TestCase):
                 env['BRZA_CLOUD_ORPHAN_TTL'] = raw
                 runtime = cloud_runtime.CloudRuntime(env=env, log_path=str(self.log), timeout_s=2)
                 self.assertEqual(runtime.orphan_ttl_s, int(raw))
+        env = self.env()
+        env.pop('BRZA_CLOUD_ORPHAN_TTL', None)
+        runtime = cloud_runtime.CloudRuntime(env=env, log_path=str(self.log), timeout_s=2)
+        self.assertEqual(runtime.orphan_ttl_s, 24 * 60 * 60)
+        self.assertEqual(runtime.orphan_ttl_s, cloud_runtime.ORPHAN_TTL_S)
         saved = os.environ.get('BRZA_CLOUD_ORPHAN_TTL')
         os.environ['BRZA_CLOUD_ORPHAN_TTL'] = '10'
         try:
@@ -1728,6 +1733,59 @@ class CloudRuntimeTest(unittest.TestCase):
         self.assertEqual(meta['model'], MODEL)
         second.close()
 
+    def test_send_rechecks_the_store_after_the_lock_and_does_not_spawn(self):
+        runtime = self.runtime_for(keep_home=True)
+        opened = runtime.open(self.spec())
+        home = Path(runtime._home_for('p7'))
+        chats = home / '.config' / 'cursor' / 'chats'
+        self.assertTrue(chats.is_dir())
+        before = (self.tmp / 'capture.json').read_text(encoding='utf-8')
+        real = runtime._acquire_home_lock
+
+        def drop_then_lock(path):
+            shutil.rmtree(chats)
+            real(path)
+
+        runtime._acquire_home_lock = drop_then_lock
+        try:
+            with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
+                runtime.send(opened.session_id, 'de novo')
+        finally:
+            runtime._acquire_home_lock = real
+        message = str(caught.exception)
+        self.assertEqual(message, cloud_runtime.SESSION_EXPIRED)
+        self.assertNotIn('\n', message)
+        self.assertEqual((self.tmp / 'capture.json').read_text(encoding='utf-8'), before)
+        self.assertNotIn('--resume', self.capture()['argv'])
+        meta = json.loads((home / 'persona.json').read_text(encoding='utf-8'))
+        self.assertNotIn('session_id', meta)
+        self.assertEqual(meta['persona'], 'p7')
+        self.assertEqual(meta['model'], MODEL)
+
+    def test_send_refuses_an_unreadable_chat_root_and_keeps_the_id(self):
+        runtime = self.runtime_for(keep_home=True)
+        opened = runtime.open(self.spec())
+        home = Path(runtime._home_for('p7'))
+        chats = home / '.config' / 'cursor' / 'chats'
+        self.addCleanup(lambda: os.chmod(chats, 0o700))
+        os.chmod(chats, 0)
+        before = (self.tmp / 'capture.json').read_text(encoding='utf-8')
+        try:
+            with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
+                runtime.send(opened.session_id, 'de novo')
+        finally:
+            os.chmod(chats, 0o700)
+        message = str(caught.exception)
+        self.assertEqual(message, cloud_runtime.CHAT_UNREADABLE)
+        self.assertNotIn('\n', message)
+        self.assertNotIn(cloud_runtime.SESSION_EXPIRED, message)
+        self.assertEqual((self.tmp / 'capture.json').read_text(encoding='utf-8'), before)
+        self.assertNotIn('--resume', self.capture()['argv'])
+        meta = json.loads((home / 'persona.json').read_text(encoding='utf-8'))
+        self.assertEqual(meta['session_id'], opened.session_id)
+        self.assertEqual(meta['persona'], 'p7')
+        self.assertEqual(meta['model'], MODEL)
+
     def test_close_leaves_the_turn_files_until_the_other_process_releases(self):
         ready = self.tmp / 'ready'
         release = self.tmp / 'release'
@@ -1851,6 +1909,18 @@ class CloudRuntimeTest(unittest.TestCase):
             with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
                 runtime._acquire_home_lock(home)
             self.assertEqual(str(caught.exception), cloud_runtime.LOCK_DIR_REFUSED)
+            self.assertEqual(list(target.iterdir()), [])
+            self.assertNotIn(os.path.normpath(home), cloud_runtime._PROCESS_LOCKS)
+        with self.subTest(case='symlink-dir-tight'):
+            reset()
+            target = self.tmp / 'lock-target-tight'
+            target.mkdir()
+            os.chmod(target, 0o700)
+            lock_dir.symlink_to(target)
+            with self.assertRaises(cloud_runtime.CloudTurnError) as caught:
+                runtime._acquire_home_lock(home)
+            self.assertEqual(str(caught.exception), cloud_runtime.LOCK_DIR_REFUSED)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o700)
             self.assertEqual(list(target.iterdir()), [])
             self.assertNotIn(os.path.normpath(home), cloud_runtime._PROCESS_LOCKS)
         with self.subTest(case='symlink-file'):

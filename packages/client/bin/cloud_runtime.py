@@ -19,8 +19,9 @@ espera. Se o lock não vier, esse home fica intocado. Sem lock, o store sai pelo
 O TTL fica entre 1 h e 7 d (`BRZA_CLOUD_ORPHAN_TTL`, em segundos); valor inválido ou
 fora da faixa recusa numa linha. mtime no futuro conta como expirado. Sobra na órfã
 vira uma linha e o turno da outra persona segue. O `send` só usa o id ativo se o
-diretório `.config/cursor/chats/*/<id>` existe; sem ele, o id sai do `persona.json`
-e o turno é recusado. O lock mora fora do home, num diretório `0700` que não é
+diretório `.config/cursor/chats/*/<id>` existe. A conferência se repete com o lock
+já seguro, antes de subir o agent. Sem o diretório, o id sai do `persona.json`.
+Sem leitura, o id fica e o turno é recusado. O lock mora fora do home, num diretório `0700` que não é
 symlink, e não é apagado. Arquivo de estado da CLI é lido pelo conteúdo antes da
 limpeza: a chave, ou
 leitura que falha, recusa o turno, e o arquivo sai quando a remoção dá. Chat,
@@ -83,6 +84,7 @@ ORPHAN_TTL_ERROR = (
 ORPHAN_LEFTOVER_WARNING = (
     'cloud: a persona órfã ficou com sobra no home. A limpeza seguiu.')
 SESSION_EXPIRED = 'cloud: a sessão expirou ou foi fechada; abra uma nova.'
+CHAT_UNREADABLE = 'cloud: não deu para ler o diretório do chat da sessão.'
 LOCK_IN_USE = 'cloud: o home da persona já está em uso neste processo.'
 LOCK_UNAVAILABLE = 'cloud: este sistema não trava o home da persona.'
 LOCK_DIR_REFUSED = 'cloud: o diretório de locks da persona não está fechado.'
@@ -171,8 +173,9 @@ class CloudRuntime:
     def send(self, session_id, prompt):
         """Turno seguinte. O `session_id` do JSON do `open` vai em `--resume`.
 
-        Sem o diretório da sessão em `.config/cursor/chats`, o id sai do
-        `persona.json` e o turno é recusado.
+        O diretório em `.config/cursor/chats` é conferido de novo com o lock já
+        seguro, antes de subir o agent. Sem o diretório, o id sai do
+        `persona.json`. Sem leitura, o id fica e o turno é recusado.
         """
         self._require_turn('send')
         if not isinstance(session_id, str) or not session_id:
@@ -180,9 +183,7 @@ class CloudRuntime:
         meta = self._meta_for(session_id)
         label = _safe_name(meta.get('persona'))
         home = self._homes.get(label) or self._home_for(meta['persona'])
-        if not _chat_store_exists(home, session_id):
-            self._forget_session(home, session_id)
-            raise CloudTurnError(SESSION_EXPIRED) from None
+        self._require_live_chat(home, session_id)
         return self._turn(capability='send', persona=meta['persona'], model=meta['model'],
                           workspace=meta['workspace'], mode=meta.get('mode') or 'agent',
                           session=session_id, prompt=prompt)
@@ -440,6 +441,8 @@ class CloudRuntime:
         _refuse_home(home, key, session, keep_caches=True, ignore_lock=True)
         before = _snapshot(workspace)
         cache_before = _snapshot(self._shared_cache())
+        if session is not None:
+            self._require_live_chat(home, session)
         argv = self._argv(binary, model, workspace, mode, session, prompt)
         env = self._child_env(key, home)
         started = time.monotonic()
@@ -608,6 +611,13 @@ class CloudRuntime:
         path = os.path.join(home, META_NAME)
         Path(path).write_text(json.dumps(clean, ensure_ascii=False), encoding='utf-8')
         os.chmod(path, 0o600)
+
+    def _require_live_chat(self, home, session_id):
+        """Ausente, o id sai. Ilegível, o id fica e o turno para."""
+        if _chat_store_exists(home, session_id):
+            return
+        self._forget_session(home, session_id)
+        raise CloudTurnError(SESSION_EXPIRED) from None
 
     def _forget_session(self, home, session_id):
         """Tira o id ativo. Os outros campos do `persona.json` ficam."""
@@ -843,7 +853,10 @@ def _is_real_dir(path):
 
 
 def _chat_store_exists(home, session_id):
-    """O store ativo é `.config/cursor/chats/<bucket>/<session_id>`, sem seguir link."""
+    """O store ativo é `.config/cursor/chats/<bucket>/<session_id>`, sem seguir link.
+
+    Diretório ausente devolve falso. Falha de leitura sobe `CloudTurnError`.
+    """
     if not isinstance(session_id, str) or session_id in ('', '.', '..'):
         return False
     if os.sep in session_id or (os.altsep and os.altsep in session_id):
@@ -853,8 +866,10 @@ def _chat_store_exists(home, session_id):
         return False
     try:
         names = os.listdir(root)
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        raise CloudTurnError(CHAT_UNREADABLE) from None
     for name in names:
         bucket = os.path.join(root, name)
         if _is_real_dir(bucket) and _is_real_dir(os.path.join(bucket, session_id)):

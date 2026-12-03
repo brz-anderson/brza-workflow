@@ -1743,6 +1743,54 @@ sys.stdout.write(text)
 
 
 class TitleEncodingTest(unittest.TestCase):
+    def test_configure_stdio_reconfigures_every_stream(self):
+        class Stream:
+            def __init__(self):
+                self.encoding = 'cp1252'
+
+            def reconfigure(self, encoding=None, **_kwargs):
+                self.encoding = encoding
+
+        streams = [Stream(), Stream(), Stream()]
+        with patch.object(sys, 'stdin', streams[0]), patch.object(sys, 'stdout', streams[1]), \
+                patch.object(sys, 'stderr', streams[2]):
+            GLOBALS['configure_stdio']()
+        for stream in streams:
+            self.assertEqual(stream.encoding, 'utf-8')
+
+    def test_read_utf8_returns_the_accented_title_under_cp1252_io(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        prompt = root / 'titulo.txt'
+        prompt.write_bytes('Ação no núcleo, ç\n'.encode('utf-8'))
+        out = root / 'out.txt'
+        driver = (
+            'import os, runpy\n'
+            'from pathlib import Path\n'
+            'mod = runpy.run_path(os.environ["SESSIONS"], run_name="brza_sessions_under_test")\n'
+            'g = mod["main"].__globals__\n'
+            'Path(os.environ["OUT"]).write_bytes(g["read_utf8"](Path(os.environ["PROMPT"])).encode("utf-8"))\n'
+        )
+        env = os.environ.copy()
+        env.update({
+            'LC_ALL': 'C',
+            'LANG': 'C',
+            'LC_CTYPE': 'C',
+            'PYTHONIOENCODING': 'cp1252',
+            'PYTHONUTF8': '0',
+            'SESSIONS': str(Path(__file__).resolve().parent.parent.parent / 'packages' / 'client' / 'bin' / 'brza-sessions'),
+            'PROMPT': str(prompt),
+            'OUT': str(out),
+            'HOME': str(root),
+            'BRZA_REGISTRY': '/nonexistent/brza/workspaces.toml',
+        })
+        for name in ('CURSOR_CONVERSATION_ID', 'BRZA_CLOUD_ORPHAN_TTL', 'BRZA_CURSOR_API_KEY', 'CURSOR_API_KEY'):
+            env.pop(name, None)
+        proc = subprocess.run([sys.executable, '-c', driver], env=env, cwd=root, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode('utf-8', 'replace'))
+        self.assertEqual(out.read_bytes(), 'Ação no núcleo, ç\n'.encode('utf-8'))
+
     def test_prompt_file_and_stdio_stay_utf8_under_cp1252_io(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
