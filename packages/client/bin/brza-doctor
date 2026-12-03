@@ -10,7 +10,8 @@
       AVISO python dos hooks: o workspace liga os hooks e não tem o .measurements/, que nenhum hook gravou; ou o python3
             não responde e falta a BRZA_PYTHON, que os comandos da norma ("${BRZA_PYTHON:-python3}") usam
       ERRO  links: algum brza-* do checkout do brza-workflow (bin/ e packages/client/bin/) ou do scripts/brza/ do workspace
-            sem o link certo em ~/.local/bin, ou link brza-* sem alvo (o link_state do brza-install)
+            sem o link certo em ~/.local/bin, ou link brza-* sem alvo (o link_state do brza-install). No Windows, o
+            `brza` do bin/ entra na mesma conferência.
       ERRO  registro: o workspace do cwd com `[code].path` e sem entrada no ~/.config/brza/workspaces.toml, o registro
             ilegível, ou um código ligado a dois workspaces
       ERRO  chat: o agentCmdOverrides.claude do app não é o ~/.local/bin/claude-brza, ou o link dele falta
@@ -176,7 +177,8 @@ def dangling() -> list[str]:
 
 def links() -> dict:
     """Os links do núcleo (--all), do cliente (--client) e do scripts/brza/ do workspace (--local), cada nome com o
-    comando que o conserta. O nome do núcleo ou do cliente vale mais que o do mesmo nome no scripts/brza/ do workspace."""
+    comando que o conserta. O nome do núcleo ou do cliente vale mais que o do mesmo nome no scripts/brza/ do workspace.
+    No Windows, o `brza` do bin/ entra junto com o --all."""
     groups = [('--all', core_dir()), ('--client', client_dir())]
     local = runtime.WORKSPACE / 'scripts' / 'brza' if runtime.WORKSPACE else None
     if local and local.is_dir():
@@ -188,12 +190,15 @@ def links() -> dict:
     for flag, folder in groups:
         if not folder.is_dir():
             continue
-        for name in commands(folder):
+        names = [(name, folder / name) for name in commands(folder)]
+        if flag == '--all':
+            names += list(INSTALL['dispatcher']())
+        for name, source in names:
             if name in seen:
                 continue
             seen.add(name)
             total += 1
-            if (state := link_state(name, folder / name)) != 'ok':
+            if (state := link_state(name, source)) != 'ok':
                 bad[name] = state
                 if flag not in flags:
                     flags.append(flag)

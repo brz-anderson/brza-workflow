@@ -305,6 +305,14 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(self.line(out, 'medição').startswith('ERRO'))
 
+    def test_no_windows_o_brza_ausente_e_erro_de_link(self):
+        make_exec(self.core / 'brza')
+        with patch.dict(GLOBALS['link_state'].__globals__, {'WINDOWS': True}):
+            code, out = self.run_doctor()
+        self.assertEqual(code, 1, out)
+        self.assertIn('brza ausente', self.line(out, 'links'))
+        self.assertIn('brza install --all', out)
+
     def test_link_ausente_do_nucleo_e_erro_que_manda_o_install_all(self):
         (self.bin / 'brza-note').unlink()
         code, out = self.run_doctor()
