@@ -34,6 +34,8 @@ WHY = {
              "2026-11-02: o caminho do app tem espaço, e o bloco roda em bash",
     "feedback": "o gênero `work/feedbacks/`, uma nota por execução e sem `status`, com as cinco seções e model, effort "
                 "e result",
+    "memoria-lancamento": "o lançamento no papel code liga a memória do workstream; sem workstream, ela fica no "
+                          ".claude do projeto",
 }
 
 DIFFERENCES = [
@@ -375,6 +377,15 @@ DIFFERENCES.append(Difference(
 ))
 
 # PLN-012/P5.6: o aviso também alcança outras sessões quando o turno atual ainda não terminou.
+DIFFERENCES.append(Difference(
+    "CLAUDE.md", "memoria-lancamento",
+    "de lá, por symlink, ao do workstream. A sessão sem esse arquivo, como a da `master`, usa a memória compartilhada do\n"
+    "runtime, que fica vazia.",
+    "de lá, por symlink, ao do workstream. O lançamento do `claude` no papel `code` faz o mesmo apontamento no checkout da\n"
+    "sessão, pelo `brza sessions`, pelo `claude-brza` e pela função `claude`, também fora de um worktree. Sem workstream\n"
+    "resolvível, a memória continua no `.claude` do projeto e o lançamento avisa em stderr o caminho. A sessão sem esse\n"
+    "arquivo, como a da `master`, usa a memória compartilhada do runtime, que fica vazia.",
+))
 DIFFERENCES.append(Difference(
     ".claude/skills/close-task/SKILL.md", "norma-comum",
     'python3 scripts/summarize_measurements.py --by-task --pending --session "$CLAUDE_CODE_SESSION_ID"',

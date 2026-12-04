@@ -13,11 +13,13 @@ papel `notes` — ou, para o repositório de código, o registro da máquina (~/
 workspace pelo common dir. A BRZA_WORKSPACE, apontando para um workspace com manifesto, só escolhe a raiz.
 
 Com workspace e papel, o wrapper faz o mesmo que a `brza_claude`: põe a BRZA_WORKSPACE=<raiz> e o --settings do
-workspace. No papel `code`, e só nele, acrescenta também o `--agents` com os subagentes do .claude/agents do workspace
-(o brza_runtime.agents_json), se houver algum e a chamada não trouxer o `--agents`; no workspace o claude já lê o
-.claude/agents do projeto. Fora disso — o `--version`, o one-shot que o app roda com cwd=/ e qualquer repositório sem
-ligação —, o claude puro, com os argumentos intactos. Qualquer falha também cai no claude puro, porque o override vale
-para todo chat do Claude no app.
+workspace. No papel `code`, e só nele, liga a memória do checkout ao workstream do plano da branch — o
+`autoMemoryDirectory` e o `.claude/agent-memory` — e acrescenta também o `--agents` com os subagentes do .claude/agents
+do workspace (o brza_runtime.agents_json), se houver algum e a chamada não trouxer o `--agents`; no workspace o claude
+já lê o .claude/agents do projeto. Sem workstream resolvível, o `memory` dos subagentes continua e a memória fica no
+`.claude` do projeto: o aviso em stderr diz o caminho, e o lançamento segue. Fora disso — o `--version`, o one-shot
+que o app roda com cwd=/ e qualquer repositório sem ligação —, o claude puro, com os argumentos intactos. Qualquer
+falha de achar o workspace também cai no claude puro, porque o override vale para todo chat do Claude no app.
 
 O claude real é o primeiro `claude` do PATH que não seja este arquivo. Nenhum nome ou caminho de workspace é fixo.
 """
@@ -46,6 +48,17 @@ def workspace_of(cwd: Path, environ):
     com a BRZA_WORKSPACE apontando para outro."""
     found = brza_root.find(cwd, environ)
     return found if found and found.role else None
+
+
+def ensure_memory(cwd: Path, environ):
+    """Liga a memória do papel `code`. Falha aqui não tira o --settings: o aviso diz onde a memória fica."""
+    try:
+        import brza_runtime
+        brza_runtime.ensure_code_memory(cwd, environ)
+    except Exception as e:
+        where = cwd / '.claude'
+        print(f'aviso: sem workstream resolvível para {cwd}: {e}; a memória fica no .claude do projeto ({where})',
+              file=sys.stderr)
 
 
 def code_agents(workspace: Path):
@@ -77,6 +90,8 @@ def command(claude, argv, cwd: Path, environ):
     token = mcp_token(environ)
     if token:  # o .mcp.json lê o Bearer de ${BRZA_MCP_TOKEN}
         env['BRZA_MCP_TOKEN'] = token
+    if found.role == 'code':
+        ensure_memory(cwd, environ)
     agents = []
     if found.role == 'code' and not any(a == '--agents' or a.startswith('--agents=') for a in argv):
         agents = code_agents(found.root)

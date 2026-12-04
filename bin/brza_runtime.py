@@ -312,33 +312,36 @@ def require_workspace() -> Path:
     return WORKSPACE
 
 
-def workstream_root(name: str) -> Path:
-    """O worktree do workstream `name` em <workspace>/.worktrees; sem ele, recusa e diz o comando que o cria."""
-    root = require_workspace() / '.worktrees' / name
+def workstream_root(name: str, workspace: Path | None = None) -> Path:
+    """O worktree do workstream `name` em <workspace>/.worktrees; sem ele, recusa e diz o comando que o cria.
+    Sem `workspace`, vale o do cwd."""
+    root = (workspace or require_workspace()) / '.worktrees' / name
     if not (root / '.git').exists():
         raise Refused(f'o workstream {name} não tem worktree em {root}; crie com `brza note workstream {name}`')
     return root
 
 
-def workstreams_with_plan(number: str, refs: str) -> list[str]:
+def workstreams_with_plan(number: str, refs: str, workspace: Path | None = None) -> list[str]:
     """Os nomes dos workstreams, entre as branches de `refs` (refs/heads/workstream ou refs/remotes/<remote>/workstream),
-    que têm plans/PLN-<number>-* — um git ls-tree por ref."""
+    que têm plans/PLN-<number>-* — um git ls-tree por ref. Sem `workspace`, vale o do cwd."""
+    root = workspace or require_workspace()
     prefix = f'plans/PLN-{number}-'
     base = f'{refs}/'
     found = []
-    for ref in git('for-each-ref', '--format=%(refname)', base, cwd=require_workspace()).split():
-        names = git('ls-tree', '--name-only', '-z', ref, 'plans/', cwd=require_workspace()).split('\0')
+    for ref in git('for-each-ref', '--format=%(refname)', base, cwd=root).split():
+        names = git('ls-tree', '--name-only', '-z', ref, 'plans/', cwd=root).split('\0')
         if any(n.startswith(prefix) for n in names):
             found.append(ref.removeprefix(base))
     return sorted(found)
 
 
-def workstream_of_plan(number: str) -> str:
+def workstream_of_plan(number: str, workspace: Path | None = None) -> str:
     """O workstream que tem o plano PLN-<number>: as branches locais primeiro e, sem achar nenhuma, as do remote do
-    manifesto (`origin` sem ele). Nenhum ou mais de um recusa e pede o --workstream."""
-    remote = brza_root.workspace_remote(brza_root.read_manifest(require_workspace()) or {})
+    manifesto (`origin` sem ele). Nenhum ou mais de um recusa e pede o --workstream. Sem `workspace`, vale o do cwd."""
+    root = workspace or require_workspace()
+    remote = brza_root.workspace_remote(brza_root.read_manifest(root) or {})
     for refs in ('refs/heads/workstream', f'refs/remotes/{remote}/workstream'):
-        found = workstreams_with_plan(number, refs)
+        found = workstreams_with_plan(number, refs, root)
         if len(found) == 1:
             return found[0]
         if found:
@@ -375,6 +378,134 @@ def setup_memory(tree: Path) -> bool:
     created = not memory.is_dir()
     memory.mkdir(exist_ok=True)
     return set_auto_memory(tree, memory) or created
+
+
+class MemoryLink:
+    """O apontamento da memória de um checkout de código para o workstream, sem imprimir.
+
+    `memory` é o `memory/` do workstream quando o `autoMemoryDirectory` ficou nele. `memory_line` e `agent_line` são o
+    texto desse apontamento; cada `*_warning` é o texto de quando já havia memória no lugar e ela não foi mexida."""
+
+    def __init__(self, memory, memory_warning, memory_line, agent_warning, agent_line):
+        self.memory = memory
+        self.memory_warning = memory_warning
+        self.memory_line = memory_line
+        self.agent_warning = agent_warning
+        self.agent_line = agent_line
+
+
+def _same_directory(link: Path, target: Path) -> bool:
+    """Se o link já cai no alvo. No Windows o mesmo diretório pode diferir na caixa e na barra; o `realpath` com a
+    caixa normalizada cobre o Git Bash e o Python do Windows. No POSIX, equivale ao caminho resolvido."""
+    try:
+        if link.resolve() == target.resolve():
+            return True
+    except OSError:
+        pass
+    try:
+        return os.path.normcase(os.path.realpath(link)) == os.path.normcase(os.path.realpath(target))
+    except OSError:
+        return False
+
+
+def symlink_directory(link: Path, target: Path) -> None:
+    """Cria o link de diretório `link` → `target`. No Windows a marca de diretório é obrigatória: sem ela o link nasce
+    como arquivo e a memória dos agentes não entra na pasta. No POSIX a marca é ignorada."""
+    link.symlink_to(target, target_is_directory=True)
+
+
+def link_workstream_memory(checkout: Path, workstream: Path, *, session: bool = True,
+                           agents: bool = True) -> MemoryLink:
+    """Liga a memória do `checkout` ao workstream: o `autoMemoryDirectory` aponta para `<workstream>/memory` e
+    `.claude/agent-memory` é um link para o do workstream. Idempotente. Não apaga nem substitui conteúdo: link que já
+    aponta para outro lugar, ou diretório real no lugar do link, fica como está e volta em `*_warning`. Não imprime.
+    `session` e `agents` ligam cada metade; as duas juntas são o apontamento inteiro."""
+    checkout = Path(checkout)
+    workstream = Path(workstream).resolve()
+    memory = workstream / 'memory'
+    memory_path, memory_warning, memory_line = None, None, None
+    if session:
+        try:
+            set_auto_memory(checkout, memory)
+        except BrzaError as e:
+            memory_warning = f'aviso:    sem a memória do workstream em {checkout}: {e}'
+        else:
+            memory_path = memory
+            settings = checkout / '.claude' / 'settings.local.json'
+            memory_line = f'memória:  {memory}  (autoMemoryDirectory em {settings})'
+    agent_warning, agent_line = None, None
+    if agents:
+        target = workstream / '.claude' / 'agent-memory'
+        link = checkout / '.claude' / 'agent-memory'
+        if link.is_symlink():
+            if not _same_directory(link, target):
+                agent_warning = (f'aviso:    {link} já é um link para {os.path.realpath(link)}, e não para {target}; '
+                                 f'não o troquei')
+        elif link.exists():
+            agent_warning = (f'aviso:    {link} já existe e não é um link; não o substituí, e a memória dos agentes '
+                             f'fica aí, fora do workstream ({target})')
+        else:
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+                link.parent.mkdir(parents=True, exist_ok=True)
+                symlink_directory(link, target)
+            except OSError as e:
+                agent_warning = f'aviso:    sem o link da memória dos agentes em {link}: {e}'
+            else:
+                agent_line = f'agentes:  {link} -> {target}'
+    return MemoryLink(memory_path, memory_warning, memory_line, agent_warning, agent_line)
+
+
+def project_memory_warning(checkout: Path, branch: str | None = None, reason: str | None = None) -> str:
+    """O aviso de quando a memória do lançamento fica no `.claude` do projeto: diz o checkout, a branch e o caminho."""
+    checkout = Path(checkout)
+    text = f'aviso: sem workstream resolvível para {checkout}'
+    if branch:
+        text += f' (branch {branch})'
+    if reason:
+        text += f': {reason}'
+    return text + f'; a memória fica no .claude do projeto ({checkout / ".claude"})'
+
+
+def ensure_code_memory(checkout: Path, environ: dict | None = None) -> None:
+    """No papel `code`, liga a memória do checkout ao workstream do plano da branch. Sem workstream resolvível, avisa
+    em stderr que a memória fica no `.claude` do projeto e não altera o checkout: o `memory: project` continua gravando
+    ali. Fora do papel `code`, não faz nada. Não levanta, para o lançamento seguir. `environ` é o da chamada, para o
+    papel sair do mesmo lugar que o resto do lançamento."""
+    checkout = Path(checkout)
+    try:
+        _ensure_code_memory(checkout, environ)
+    except Exception as e:
+        print(project_memory_warning(checkout, None, str(e)), file=sys.stderr)
+
+
+def _plan_of_branch(manifest: dict, branch: str):
+    """O número do plano na branch do código, pelo `[code].plan_branch` do manifesto, ou None."""
+    if not branch:
+        return None
+    found = brza_root.plan_branch(manifest).match(branch)
+    return found.group(1) if found else None
+
+
+def _ensure_code_memory(checkout: Path, environ: dict | None) -> None:
+    found = brza_root.find(checkout, environ, branch=True)
+    if found is None or found.role != 'code':
+        return
+    branch = found.branch or ''
+    number = _plan_of_branch(found.manifest, branch)
+    if number is None:
+        reason = 'a branch não traz pln-NNN' if branch else 'a branch não foi lida'
+        print(project_memory_warning(checkout, branch or None, reason), file=sys.stderr)
+        return
+    try:
+        tree = workstream_root(workstream_of_plan(number, found.root), found.root)
+    except (Refused, BrzaError) as e:
+        print(project_memory_warning(checkout, branch, str(e)), file=sys.stderr)
+        return
+    linked = link_workstream_memory(checkout, tree)
+    for warning in (linked.memory_warning, linked.agent_warning):
+        if warning:
+            print(warning, file=sys.stderr)
 
 
 # O --agents do claude
