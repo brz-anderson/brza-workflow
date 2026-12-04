@@ -125,9 +125,9 @@ O `--title` define o título da aba; sem ele, usa o nome. Com `--rename`, Claude
 do briefing inicial; Codex usa o título da aba como nome; Grok e Antigravity mantêm o nome no mapa. O `--wait`
 de abertura espera o id do provedor e, com `--rename`, a confirmação do nome nos runtimes que suportam.
 Somente Claude usa as checagens de `claude-brza` e hooks. No `claude`, com o checkout no papel `code`, a abertura liga
-antes a memória do workstream do plano da branch: o `autoMemoryDirectory` e o `.claude/agent-memory`. Sem workstream
-resolvível, a memória fica no `.claude` do projeto e a abertura avisa em stderr, sem falhar. O `claude-brza` e a função
-`claude` fazem o mesmo em todo lançamento nesse papel.
+antes a memória do workstream do plano da branch: o `autoMemoryDirectory` e o `.claude/agent-memory`. Trocar de plano
+refaz o link. Sem workstream resolvível, o ponteiro que ainda aponta para um workstream sai e a memória volta a ser a
+padrão; o aviso em stderr diz isso só quando não sobrou ponteiro. O `claude-brza` e a função `claude` fazem o mesmo.
 
 As personas enviam `status` com `dispatchId` e `round_id` ao concluir cada rodada. Só enviam `worker_done`
 quando a coordenação pede o encerramento: isso arma o fechamento automático em cerca de dois minutos,

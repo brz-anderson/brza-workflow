@@ -40,8 +40,11 @@ O `brza note workstream` grava no `.claude/settings.local.json` do worktree, for
 apontando para o `memory/` dele; o `brza note memory-setup` faz o mesmo nos worktrees que já existem. O `brza tree` faz
 o mesmo no worktree do `{{code.name}}`, apontando para o `memory/` do workstream do plano, e liga o `.claude/agent-memory`
 de lá, por symlink, ao do workstream. O lançamento do `claude` no papel `code` faz o mesmo apontamento no checkout da
-sessão, pelo `brza sessions`, pelo `claude-brza` e pela função `claude`, também fora de um worktree. Sem workstream
-resolvível, a memória continua no `.claude` do projeto e o lançamento avisa em stderr o caminho. A sessão sem esse
+sessão, pelo `brza sessions`, pelo `claude-brza` e pela função `claude`, também fora de um worktree. Trocar de plano
+refaz o link para o workstream novo; diretório real com conteúdo não é substituído. Caminho que resolve fora do
+workstream e de `.worktrees` não é ligado, e a memória fica a padrão. Sem workstream resolvível, o
+lançamento tira o ponteiro que ainda aponta para um workstream e a memória volta a ser a padrão; o aviso em stderr diz
+isso só quando não sobrou ponteiro. A sessão sem esse
 arquivo, como a da `{{workspace.branch}}`, usa a memória compartilhada do runtime, que fica vazia.
 
 Os subagentes por papel vêm do `.claude/agents/` daqui. No `{{code.name}}`, que não lê esse diretório, o `claude-brza` e

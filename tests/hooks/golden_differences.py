@@ -34,8 +34,9 @@ WHY = {
              "2026-11-02: o caminho do app tem espaço, e o bloco roda em bash",
     "feedback": "o gênero `work/feedbacks/`, uma nota por execução e sem `status`, com as cinco seções e model, effort "
                 "e result",
-    "memoria-lancamento": "o lançamento no papel code liga a memória do workstream; sem workstream, ela fica no "
-                          ".claude do projeto",
+    "memoria-lancamento": "o lançamento no papel code liga a memória do workstream; sem workstream, ela volta à "
+                          "padrão só quando não sobra ponteiro",
+    "reviewer-sem-escrita": "o reviewer não grava memória: disallowedTools tira Write e Edit, que o memory acrescenta",
 }
 
 DIFFERENCES = [
@@ -378,12 +379,20 @@ DIFFERENCES.append(Difference(
 
 # PLN-012/P5.6: o aviso também alcança outras sessões quando o turno atual ainda não terminou.
 DIFFERENCES.append(Difference(
+    ".claude/agents/reviewer.md", "reviewer-sem-escrita",
+    "tools: Read, Grep, Glob, Bash\nmodel: opus\nmemory: project\n",
+    "tools: Read, Grep, Glob, Bash\ndisallowedTools: Write, Edit\nmodel: opus\nmemory: project\n",
+))
+DIFFERENCES.append(Difference(
     "CLAUDE.md", "memoria-lancamento",
     "de lá, por symlink, ao do workstream. A sessão sem esse arquivo, como a da `master`, usa a memória compartilhada do\n"
     "runtime, que fica vazia.",
     "de lá, por symlink, ao do workstream. O lançamento do `claude` no papel `code` faz o mesmo apontamento no checkout da\n"
-    "sessão, pelo `brza sessions`, pelo `claude-brza` e pela função `claude`, também fora de um worktree. Sem workstream\n"
-    "resolvível, a memória continua no `.claude` do projeto e o lançamento avisa em stderr o caminho. A sessão sem esse\n"
+    "sessão, pelo `brza sessions`, pelo `claude-brza` e pela função `claude`, também fora de um worktree. Trocar de plano\n"
+    "refaz o link para o workstream novo; diretório real com conteúdo não é substituído. Caminho que resolve fora do\n"
+    "workstream e de `.worktrees` não é ligado, e a memória fica a padrão. Sem workstream resolvível, o\n"
+    "lançamento tira o ponteiro que ainda aponta para um workstream e a memória volta a ser a padrão; o aviso em stderr diz\n"
+    "isso só quando não sobrou ponteiro. A sessão sem esse\n"
     "arquivo, como a da `master`, usa a memória compartilhada do runtime, que fica vazia.",
 ))
 DIFFERENCES.append(Difference(

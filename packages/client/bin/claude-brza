@@ -51,14 +51,13 @@ def workspace_of(cwd: Path, environ):
 
 
 def ensure_memory(cwd: Path, environ):
-    """Liga a memória do papel `code`. Falha aqui não tira o --settings: o aviso diz onde a memória fica."""
+    """Liga a memória do papel `code` na raiz do checkout. Falha aqui não tira o --settings."""
     try:
         import brza_runtime
-        brza_runtime.ensure_code_memory(cwd, environ)
+        brza_runtime.ensure_code_memory(brza_runtime.checkout_root(cwd), environ)
     except Exception as e:
-        where = cwd / '.claude'
-        print(f'aviso: sem workstream resolvível para {cwd}: {e}; a memória fica no .claude do projeto ({where})',
-              file=sys.stderr)
+        import brza_runtime
+        print(brza_runtime.project_memory_warning(cwd, None, str(e), default_in_use=False), file=sys.stderr)
 
 
 def code_agents(workspace: Path):

@@ -32,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
                     help='no papel code, liga a memória do cwd ao workstream; sem workstream, avisa em stderr')
     args = ap.parse_args(argv)
     if args.ensure_memory:
-        runtime.ensure_code_memory(Path.cwd())
+        runtime.ensure_code_memory(runtime.checkout_root(Path.cwd()))
         return 0
     try:
         text = runtime.agents_json(args.workspace or runtime.require_workspace())

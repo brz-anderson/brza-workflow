@@ -133,7 +133,7 @@ class MemoryLaunchTest(unittest.TestCase):
         git('checkout', '-q', '-B', name, cwd=self.code)
         self.reset_checkout()
 
-    def open_session(self, *, expect_link: bool) -> tuple[int, str, str, list]:
+    def open_session(self, *, expect_link: bool, agent: str = 'claude') -> tuple[int, str, str, list]:
         launches = []
 
         def brza(*args):
@@ -160,8 +160,8 @@ class MemoryLaunchTest(unittest.TestCase):
                                       'chat_blocker': lambda checkout: None, 'running': lambda name: False,
                                       'mapped_and_open': lambda name: False,
                                       'coordinator_identity': lambda: 'term-test'}):
-                with redirect_stdout(out), redirect_stderr(err), patch.object(
-                        sys, 'argv', ['brza-sessions', 'sessao', '--checkout', str(self.code), '--title', 'T']):
+                argv = ['brza-sessions', 'sessao', '--agent', agent, '--checkout', str(self.code), '--title', 'T']
+                with redirect_stdout(out), redirect_stderr(err), patch.object(sys, 'argv', argv):
                     code = SESSIONS['main']()
         return code, out.getvalue(), err.getvalue(), launches
 
@@ -239,8 +239,9 @@ class MemoryLaunchTest(unittest.TestCase):
             with self.subTest(branch=branch):
                 self.branch(branch)
                 args, err = self.command()
-                self.assertIn('aviso:', err)
-                self.assertIn(str(self.code / '.claude'), err)
+                self.assertIn('memória padrão em uso', err)
+                self.assertIn(f'{self.code.name}/.claude', err)
+                self.assertNotIn(str(self.code), err)
                 self.assertEqual(json.loads(args[args.index('--agents') + 1])['reviewer']['memory'], 'project')
                 self.assertFalse(self.checkout_link().exists())
                 self.assertFalse(self.settings_path().exists())
@@ -255,8 +256,9 @@ class MemoryLaunchTest(unittest.TestCase):
         self.branch('sem-plano')
         code, out, err, launches = self.open_session(expect_link=False)
         self.assertEqual(code, 0, out + err)
-        self.assertIn('aviso:', err)
-        self.assertIn(str(self.code / '.claude'), err)
+        self.assertIn('memória padrão em uso', err)
+        self.assertIn(f'{self.code.name}/.claude', err)
+        self.assertNotIn(str(self.code), err)
         self.assertTrue(launches)
         self.assertFalse(self.checkout_link().is_symlink())
 
@@ -274,7 +276,7 @@ class MemoryLaunchTest(unittest.TestCase):
         self.assertEqual(settings['autoMemoryDirectory'], str(self.memory_path()))
         self.assertEqual((self.memory_path() / 'antiga.md').read_text(), 'antiga\n')
 
-    def test_an_existing_symlink_to_another_directory_is_not_replaced(self):
+    def test_a_symlink_to_another_directory_is_relinked_and_the_old_content_stays(self):
         other = self.base / 'outra-memoria'
         (other / 'reviewer').mkdir(parents=True)
         (other / 'reviewer' / 'fora.md').write_text('fora\n')
@@ -282,9 +284,9 @@ class MemoryLaunchTest(unittest.TestCase):
         link.parent.mkdir(parents=True)
         link.symlink_to(other, target_is_directory=True)
         _, err = self.command()
-        self.assertIn('não o troquei', err)
-        self.assertEqual(os.path.realpath(link), os.path.realpath(other))
-        self.assertEqual((link / 'reviewer' / 'fora.md').read_text(), 'fora\n')
+        self.assertEqual(err, '')
+        self.assert_points_at_workstream()
+        self.assertEqual((other / 'reviewer' / 'fora.md').read_text(), 'fora\n')
         self.assertFalse((self.agent_target() / 'reviewer' / 'fora.md').exists())
 
     def test_the_directory_symlink_is_marked_as_a_directory(self):
@@ -298,6 +300,133 @@ class MemoryLaunchTest(unittest.TestCase):
             runtime.symlink_directory(Path('link'), Path('target'))
         self.assertIs(seen['flag'], True)
         self.assertEqual(seen['target'], Path('target'))
+
+    def test_switching_plans_relinks_and_main_returns_to_the_default_memory(self):
+        _, err = self.command()
+        self.assertEqual(err, '')
+        (self.checkout_link() / 'reviewer' / 'a.md').write_text('em A\n')
+        stream_b = self.ws / '.worktrees' / 'outra'
+        git('worktree', 'add', '-q', '-b', 'workstream/outra', str(stream_b), cwd=self.ws)
+        plan = stream_b / 'plans' / 'PLN-002-y' / 'PLN-002-plan.md'
+        plan.parent.mkdir(parents=True)
+        plan.write_text('# dois\n')
+        git('add', '.', cwd=stream_b)
+        git('commit', '-qm', 'plano 2', cwd=stream_b)
+        git('checkout', '-q', '-B', 'feat/pln-002-la', cwd=self.code)
+        _, err = self.command()
+        self.assertEqual(err, '')
+        self.assertEqual(os.path.realpath(self.checkout_link()),
+                         os.path.realpath(stream_b / '.claude' / 'agent-memory'))
+        settings = json.loads(self.settings_path().read_text())
+        self.assertEqual(settings['autoMemoryDirectory'], str(stream_b / 'memory'))
+        (self.checkout_link() / 'reviewer').mkdir(parents=True)
+        (self.checkout_link() / 'reviewer' / 'b.md').write_text('em B\n')
+        self.assertEqual((self.stream / '.claude' / 'agent-memory' / 'reviewer' / 'a.md').read_text(), 'em A\n')
+        self.assertFalse((self.stream / '.claude' / 'agent-memory' / 'reviewer' / 'b.md').exists())
+        self.assertEqual((stream_b / '.claude' / 'agent-memory' / 'reviewer' / 'b.md').read_text(), 'em B\n')
+        git('checkout', '-q', '-B', 'main', cwd=self.code)
+        _, err = self.command()
+        self.assertIn('memória padrão em uso', err)
+        self.assertNotIn(str(self.code), err)
+        self.assertFalse(self.checkout_link().is_symlink())
+        if self.settings_path().is_file():
+            self.assertNotIn('autoMemoryDirectory', json.loads(self.settings_path().read_text()))
+        note = self.code / '.claude' / 'agent-memory' / 'reviewer' / 'c.md'
+        note.parent.mkdir(parents=True, exist_ok=True)
+        note.write_text('na main\n')
+        self.assertEqual(note.read_text(), 'na main\n')
+        self.assertFalse((stream_b / '.claude' / 'agent-memory' / 'reviewer' / 'c.md').exists())
+        self.assertFalse((self.stream / '.claude' / 'agent-memory' / 'reviewer' / 'c.md').exists())
+
+    def test_notes_role_does_not_link_and_code_role_does(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            runtime.ensure_code_memory(self.ws)
+        self.assertEqual(err.getvalue(), '')
+        self.assertFalse(self.checkout_link().exists())
+        self.assertFalse((self.ws / '.claude' / 'agent-memory').exists())
+        with redirect_stderr(err):
+            runtime.ensure_code_memory(self.code)
+        self.assertEqual(err.getvalue(), '')
+        self.assert_points_at_workstream()
+
+    def test_a_non_claude_session_does_not_link_memory(self):
+        code, out, err, launches = self.open_session(expect_link=False, agent='codex')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(err, '')
+        self.assertTrue(launches)
+        self.assertEqual(launches[-1][launches[-1].index('--agent') + 1], 'codex')
+        self.assertFalse(self.checkout_link().exists())
+        self.assertFalse(self.settings_path().exists())
+
+    def test_ensure_memory_flag_links_the_checkout_root_and_without_it_does_not(self):
+        agents = runpy.run_path(str(BIN / 'brza-agents'))
+        sub = self.code / 'src'
+        sub.mkdir()
+        here = Path.cwd()
+        try:
+            os.chdir(sub)
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = agents['main'](['--workspace', str(self.ws)])
+            self.assertEqual(code, 0)
+            self.assertFalse(self.checkout_link().exists())
+            self.assertFalse((sub / '.claude' / 'agent-memory').exists())
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = agents['main'](['--ensure-memory'])
+            self.assertEqual(code, 0, err.getvalue())
+        finally:
+            os.chdir(here)
+        self.assert_points_at_workstream()
+        self.assertFalse((sub / '.claude' / 'agent-memory').exists())
+
+    def test_created_memory_is_private_and_a_settings_symlink_is_not_followed(self):
+        self.command()
+        self.assertEqual(os.stat(self.memory_path()).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(self.agent_target()).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(self.settings_path()).st_mode & 0o777, 0o600)
+        target = self.base / 'settings-alvo.json'
+        target.write_text('{"keep": 1}\n')
+        self.settings_path().unlink()
+        self.settings_path().symlink_to(target)
+        with self.assertRaises(runtime.BrzaError):
+            runtime.set_auto_memory(self.code, self.memory_path())
+        self.assertEqual(target.read_text(), '{"keep": 1}\n')
+
+    def test_a_resolved_path_outside_the_workstream_and_worktrees_keeps_the_default_memory(self):
+        outside = self.base / 'fora'
+        outside.mkdir()
+        (outside / 'marcado.txt').write_text('fora\n')
+        target = self.agent_target()
+        shutil.rmtree(target)
+        target.symlink_to(outside, target_is_directory=True)
+        memory = self.memory_path()
+        shutil.rmtree(memory)
+        leaked = self.base / 'mem-fora'
+        leaked.mkdir()
+        (leaked / 'marcado.txt').write_text('mem\n')
+        memory.symlink_to(leaked, target_is_directory=True)
+        _, err = self.command()
+        self.assertIn('memória padrão em uso', err)
+        self.assertIn('fora do workstream', err)
+        link = self.checkout_link()
+        self.assertFalse(link.is_symlink())
+        self.assertEqual((outside / 'marcado.txt').read_text(), 'fora\n')
+        self.assertEqual((leaked / 'marcado.txt').read_text(), 'mem\n')
+        if self.settings_path().is_file():
+            self.assertNotIn('autoMemoryDirectory', json.loads(self.settings_path().read_text()))
+        note = self.code / '.claude' / 'agent-memory' / 'reviewer' / 'nota.md'
+        note.parent.mkdir(parents=True)
+        note.write_text('no projeto\n')
+        self.assertEqual(note.read_text(), 'no projeto\n')
+        self.assertFalse((outside / 'reviewer').exists())
+        self.assertFalse((leaked / 'reviewer').exists())
+
+    def test_the_reviewer_role_cannot_write_its_memory(self):
+        agents = json.loads(runtime.agents_json(ROOT / 'core'))
+        self.assertEqual(agents['reviewer']['disallowedTools'], ['Write', 'Edit'])
+        self.assertEqual(agents['reviewer']['memory'], 'project')
+        self.assertNotIn('disallowedTools', agents['collector'])
 
 
 if __name__ == '__main__':
