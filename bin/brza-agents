@@ -2,6 +2,7 @@
 """Imprime o JSON do `claude --agents` com os subagentes de <workspace>/.claude/agents/*.md.
 
   brza-agents [--workspace <caminho>]
+  brza-agents --ensure-memory
 
 Cada .md vira um agente: o nome é o `name` do frontmatter ou o do arquivo; `description`, `model`, `tools`, `memory`,
 `effort` e as outras chaves do frontmatter vão como estão, e o corpo vira o `prompt`. A saída é uma linha de JSON, na
@@ -10,7 +11,11 @@ a saída vier não vazia, como a função `claude` do ~/.zshrc faz.
 
 O workspace já lê o .claude/agents do projeto; o JSON serve às sessões do repositório de código, que não o têm.
 
-Saídas: 0 feito (a saída vazia quer dizer sem agentes); 1 arquivo ilegível.
+`--ensure-memory` não imprime o JSON: no papel `code`, liga a memória do cwd ao workstream do plano da branch. Sem
+workstream resolvível, avisa em stderr que a memória fica no `.claude` do projeto e sai com 0. A função `claude` chama
+isso antes do `--agents`.
+
+Saídas: 0 feito (a saída vazia quer dizer sem agentes, ou `--ensure-memory`); 1 arquivo ilegível.
 """
 import argparse
 import sys
@@ -23,7 +28,12 @@ import brza_runtime as runtime  # noqa: E402
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog='brza agents', description='Imprime o JSON do claude --agents.')
     ap.add_argument('--workspace', type=Path, help='a raiz do workspace; padrão o workspace do cwd (BRZA_WORKSPACE, manifesto ou registro)')
+    ap.add_argument('--ensure-memory', action='store_true',
+                    help='no papel code, liga a memória do cwd ao workstream; sem workstream, avisa em stderr')
     args = ap.parse_args(argv)
+    if args.ensure_memory:
+        runtime.ensure_code_memory(runtime.checkout_root(Path.cwd()))
+        return 0
     try:
         text = runtime.agents_json(args.workspace or runtime.require_workspace())
     except runtime.NoWorkspace as e:

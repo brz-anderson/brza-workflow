@@ -39,8 +39,14 @@ arquivo não existe. Antes de delegar, `ln -sfn "<scratch>/<pasta>" /private/tmp
 O `brza note workstream` grava no `.claude/settings.local.json` do worktree, fora do git, o `autoMemoryDirectory`
 apontando para o `memory/` dele; o `brza note memory-setup` faz o mesmo nos worktrees que já existem. O `brza tree` faz
 o mesmo no worktree do `{{code.name}}`, apontando para o `memory/` do workstream do plano, e liga o `.claude/agent-memory`
-de lá, por symlink, ao do workstream. A sessão sem esse arquivo, como a da `{{workspace.branch}}`, usa a memória compartilhada do
-runtime, que fica vazia.
+de lá, por symlink, ao do workstream. O lançamento do `claude` no papel `code` faz o mesmo apontamento no checkout da
+sessão, pelo `brza sessions`, pelo `claude-brza` e pela função `claude`, também fora de um worktree. Trocar de plano
+refaz o link para o workstream novo; diretório real com conteúdo não é substituído. Link de fora de `.worktrees` não
+é trocado. Caminho que resolve fora do `memory/` do próprio workstream não é ligado: se já havia ponteiro, ele
+permanece; senão a memória fica a padrão. Sem workstream resolvível, o
+lançamento tira o ponteiro que ainda aponta para um workstream e a memória volta a ser a padrão; o aviso em stderr diz
+isso só quando não sobrou ponteiro. A sessão sem esse
+arquivo, como a da `{{workspace.branch}}`, usa a memória compartilhada do runtime, que fica vazia.
 
 Os subagentes por papel vêm do `.claude/agents/` daqui. No `{{code.name}}`, que não lê esse diretório, o `claude-brza` e
 a função `claude` os passam pelo `--agents`, com o JSON que o `brza-agents` monta.
