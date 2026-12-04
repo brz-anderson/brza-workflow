@@ -411,29 +411,30 @@ def _write_nofollow(path: Path, text: str) -> None:
         raise
 
 
-def _within_memory_root(workstream: Path, path: Path) -> bool:
-    """O caminho resolvido cabe na raiz do workstream ou em `.worktrees`. Fora dos dois, não serve de memória."""
+def _resolved_in_own_dir(leaf: Path, path: Path) -> bool:
+    """O caminho resolvido de `path` fica no diretório `leaf` deste workstream. O `memory/` de outro workstream, ainda
+    que dentro de `.worktrees`, não serve."""
+    if _is_link(leaf):
+        return False
     resolved = Path(os.path.realpath(path))
-    root = Path(os.path.realpath(workstream))
-    if _under(root, resolved):
-        return True
-    trees = root.parent
-    return trees.name == '.worktrees' and _under(trees, resolved)
+    base = Path(os.path.realpath(leaf)) if leaf.exists() else Path(os.path.abspath(leaf))
+    return _under(base, resolved)
 
 
 def _private_subdir(root: Path, *parts: str) -> Path:
-    """`root/parts` como diretório real, modo 0700. Link é resolvido e só vale se o destino fica na raiz do workstream
-    ou em `.worktrees`; fora disso, recusa. Não cria diretório através de link."""
+    """`root/parts` como diretório real, modo 0700. Um link só vale se o destino resolvido fica nesse próprio
+    diretório; o `memory/` de outro workstream é recusa. Não cria diretório através de link."""
     current = Path(os.path.realpath(root))
     if not current.is_dir():
         raise BrzaError(f'{root} não é um diretório')
+    leaf = current.joinpath(*parts)
     for part in parts:
         if part in ('', '.', '..'):
             raise BrzaError(f'caminho fora de {current}')
         nxt = current / part
         if _is_link(nxt):
-            if not _within_memory_root(root, nxt):
-                raise BrzaError(f'{nxt} resolve fora do workstream e de .worktrees')
+            if not _resolved_in_own_dir(leaf, nxt):
+                raise BrzaError(f'{nxt} resolve fora do memory do próprio workstream')
             current = Path(os.path.realpath(nxt))
             if not current.is_dir():
                 raise BrzaError(f'{nxt} não é um diretório')
@@ -490,7 +491,8 @@ class MemoryLink:
     """O apontamento da memória de um checkout de código para o workstream, sem imprimir.
 
     `memory` é o `memory/` do workstream quando o `autoMemoryDirectory` ficou nele. `memory_line` e `agent_line` são o
-    texto desse apontamento; cada `*_warning` é o texto de quando já havia memória no lugar e ela não foi mexida."""
+    texto desse apontamento. `refused` é a ligação recusada porque o destino resolvido saiu do `memory/` deste
+    workstream: o ponteiro que já havia no checkout fica."""
 
     def __init__(self, memory, memory_warning, memory_line, agent_warning, agent_line, refused=False):
         self.memory = memory
@@ -521,21 +523,34 @@ def symlink_directory(link: Path, target: Path) -> None:
     link.symlink_to(target, target_is_directory=True)
 
 
+def _link_target(link: Path) -> Path:
+    raw = os.readlink(link)
+    return Path(raw) if os.path.isabs(raw) else link.parent / raw
+
+
 def _points_at_worktrees(link: Path, workspace: Path) -> bool:
-    """Se o link cai em `<workspace>/.worktrees`. O alvo é o que o link guarda, sem tratar diretório real como ponteiro."""
+    """Se o link cai em `<workspace>/.worktrees`. Diretório real não é ponteiro."""
     if not _is_link(link):
         return False
-    raw = os.readlink(link)
-    target = Path(raw) if os.path.isabs(raw) else link.parent / raw
-    return _under(workspace / '.worktrees', target)
+    return _under(workspace / '.worktrees', _link_target(link))
+
+
+def _points_at_these_worktrees(link: Path, workstream: Path) -> bool:
+    """Se o link cai no `.worktrees` deste workstream. Link de fora dele não é ponteiro nosso."""
+    root = Path(os.path.realpath(workstream))
+    trees = root.parent
+    if trees.name != '.worktrees' or not _is_link(link):
+        return False
+    return _under(trees, _link_target(link))
 
 
 def link_workstream_memory(checkout: Path, workstream: Path, *, session: bool = True,
                            agents: bool = True) -> MemoryLink:
     """Liga a memória do `checkout` ao workstream: cria `<workstream>/memory` (0700) e aponta o `autoMemoryDirectory`
-    para ele, e `.claude/agent-memory` é um link para o do workstream. Idempotente. Link que aponta para outro lugar é
-    refeito; o conteúdo fica no destino antigo. Diretório real no lugar do link não é substituído. Link commitado dentro
-    do workstream não é seguido. Não imprime. `session` e `agents` ligam cada metade."""
+    para ele, e `.claude/agent-memory` é um link para o do workstream. Idempotente. Link que já cai em `.worktrees` e
+    aponta para outro workstream é refeito; o conteúdo fica no destino antigo. Link de fora de `.worktrees` não é
+    trocado, e o aviso diz isso. Diretório real no lugar do link não é substituído. Destino resolvido fora do `memory/`
+    deste workstream recusa a ligação e não solta o ponteiro que já havia. Não imprime."""
     checkout = Path(checkout)
     memory_path, memory_warning, memory_line = None, None, None
     if session:
@@ -544,7 +559,7 @@ def link_workstream_memory(checkout: Path, workstream: Path, *, session: bool = 
             set_auto_memory(checkout, memory)
         except BrzaError as e:
             memory_warning = f'aviso:    sem a memória do workstream em {checkout}: {e}'
-            if 'fora do workstream' in str(e):
+            if 'fora do memory' in str(e):
                 return MemoryLink(None, memory_warning, None, memory_warning, None, refused=True)
         else:
             memory_path = memory
@@ -561,10 +576,15 @@ def link_workstream_memory(checkout: Path, workstream: Path, *, session: bool = 
             if not parent.exists():
                 _mkdir_private(parent)
             if _is_link(link):
-                if not _same_directory(link, target):
+                if _same_directory(link, target):
+                    pass
+                elif _points_at_these_worktrees(link, workstream):
                     os.unlink(link)
                     symlink_directory(link, target)
                     agent_line = f'agentes:  {link} -> {target}'
+                else:
+                    agent_warning = (f'aviso:    {link} é um link de fora de .worktrees para '
+                                     f'{os.path.realpath(link)}; não o troquei')
             elif link.exists():
                 agent_warning = (f'aviso:    {link} já existe e não é um link; não o substituí, e a memória dos agentes '
                                  f'fica aí, fora do workstream ({target})')
@@ -573,7 +593,7 @@ def link_workstream_memory(checkout: Path, workstream: Path, *, session: bool = 
                 agent_line = f'agentes:  {link} -> {target}'
         except (BrzaError, OSError) as e:
             agent_warning = f'aviso:    sem o link da memória dos agentes em {link}: {e}'
-            if 'fora do workstream' in str(e):
+            if 'fora do memory' in str(e):
                 return MemoryLink(memory_path, memory_warning, memory_line, agent_warning, None, refused=True)
     return MemoryLink(memory_path, memory_warning, memory_line, agent_warning, agent_line)
 
@@ -626,6 +646,27 @@ def _clear_workstream_auto_memory(checkout: Path, workspace: Path) -> bool:
     return True
 
 
+def _memory_pointer_remains(checkout: Path, workspace: Path) -> bool:
+    """Se o checkout ainda tem ponteiro: um link em `.claude/agent-memory`, ou `autoMemoryDirectory` dentro de
+    `.worktrees`. Diretório real no lugar do link é a memória do projeto, e não conta."""
+    link = checkout / '.claude' / 'agent-memory'
+    if _is_link(link):
+        return True
+    path = checkout / '.claude' / 'settings.local.json'
+    if _is_link(path) or _is_link(checkout / '.claude'):
+        return True
+    if not path.is_file():
+        return False
+    try:
+        settings = json.loads(_read_nofollow(path) or '{}')
+    except (BrzaError, ValueError):
+        return True
+    if not isinstance(settings, dict):
+        return True
+    current = settings.get('autoMemoryDirectory')
+    return isinstance(current, str) and _under(workspace / '.worktrees', Path(current))
+
+
 def release_workstream_memory(checkout: Path, workspace: Path) -> bool:
     """Tira do checkout o ponteiro que ainda aponta para um workstream: apaga o link `.claude/agent-memory` e a chave
     `autoMemoryDirectory`. O diretório do workstream fica. Diretório real no lugar do link fica. Devolve se a memória
@@ -642,10 +683,11 @@ def release_workstream_memory(checkout: Path, workspace: Path) -> bool:
 
 
 def ensure_code_memory(checkout: Path, environ: dict | None = None) -> None:
-    """No papel `code`, liga a memória do checkout ao workstream do plano da branch. Link que aponta para outro
-    workstream é refeito. Sem workstream, tira o ponteiro que ainda aponta para um workstream e a memória volta a ser
-    a padrão; o aviso diz isso só quando não sobrou ponteiro. Fora do papel `code`, não faz nada. Não levanta, para o
-    lançamento seguir. `environ` é o da chamada, para o papel sair do mesmo lugar que o resto do lançamento."""
+    """No papel `code`, liga a memória do checkout ao workstream do plano da branch. Link que já cai em `.worktrees`
+    e aponta para outro workstream é refeito. Link de fora de `.worktrees` fica, com aviso. Ligação recusada não solta
+    o ponteiro anterior. Sem workstream, tira só o ponteiro que ainda aponta para um workstream; diretório real fica.
+    O aviso diz que a memória padrão está em uso só quando não restou ponteiro. Fora do papel `code`, não faz nada.
+    Não levanta, para o lançamento seguir. `environ` é o da chamada, para o papel sair do mesmo lugar que o resto."""
     checkout = Path(checkout)
     try:
         _ensure_code_memory(checkout, environ)
@@ -683,10 +725,10 @@ def _ensure_code_memory(checkout: Path, environ: dict | None) -> None:
         return
     linked = link_workstream_memory(checkout, tree)
     if linked.refused:
-        default = release_workstream_memory(checkout, found.root)
         print(project_memory_warning(checkout, branch or None,
-                                     'o caminho resolvido fica fora do workstream e de .worktrees',
-                                     default_in_use=default), file=sys.stderr)
+                                     'o caminho resolvido fica fora do memory deste workstream',
+                                     default_in_use=not _memory_pointer_remains(checkout, found.root)),
+              file=sys.stderr)
         return
     for warning in (linked.memory_warning, linked.agent_warning):
         if warning:

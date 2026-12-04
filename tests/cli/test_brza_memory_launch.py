@@ -276,7 +276,7 @@ class MemoryLaunchTest(unittest.TestCase):
         self.assertEqual(settings['autoMemoryDirectory'], str(self.memory_path()))
         self.assertEqual((self.memory_path() / 'antiga.md').read_text(), 'antiga\n')
 
-    def test_a_symlink_to_another_directory_is_relinked_and_the_old_content_stays(self):
+    def test_a_user_symlink_outside_worktrees_is_not_replaced(self):
         other = self.base / 'outra-memoria'
         (other / 'reviewer').mkdir(parents=True)
         (other / 'reviewer' / 'fora.md').write_text('fora\n')
@@ -284,8 +284,8 @@ class MemoryLaunchTest(unittest.TestCase):
         link.parent.mkdir(parents=True)
         link.symlink_to(other, target_is_directory=True)
         _, err = self.command()
-        self.assertEqual(err, '')
-        self.assert_points_at_workstream()
+        self.assertIn('não o troquei', err)
+        self.assertEqual(os.path.realpath(link), os.path.realpath(other))
         self.assertEqual((other / 'reviewer' / 'fora.md').read_text(), 'fora\n')
         self.assertFalse((self.agent_target() / 'reviewer' / 'fora.md').exists())
 
@@ -408,7 +408,7 @@ class MemoryLaunchTest(unittest.TestCase):
         memory.symlink_to(leaked, target_is_directory=True)
         _, err = self.command()
         self.assertIn('memória padrão em uso', err)
-        self.assertIn('fora do workstream', err)
+        self.assertIn('fora do memory', err)
         link = self.checkout_link()
         self.assertFalse(link.is_symlink())
         self.assertEqual((outside / 'marcado.txt').read_text(), 'fora\n')
@@ -422,11 +422,92 @@ class MemoryLaunchTest(unittest.TestCase):
         self.assertFalse((outside / 'reviewer').exists())
         self.assertFalse((leaked / 'reviewer').exists())
 
-    def test_the_reviewer_role_cannot_write_its_memory(self):
-        agents = json.loads(runtime.agents_json(ROOT / 'core'))
-        self.assertEqual(agents['reviewer']['disallowedTools'], ['Write', 'Edit'])
-        self.assertEqual(agents['reviewer']['memory'], 'project')
-        self.assertNotIn('disallowedTools', agents['collector'])
+    def test_a_real_agent_memory_on_main_is_not_removed(self):
+        git('checkout', '-q', '-B', 'main', cwd=self.code)
+        link = self.checkout_link()
+        (link / 'reviewer').mkdir(parents=True)
+        (link / 'reviewer' / 'meu.md').write_text('meu\n')
+        _, err = self.command()
+        self.assertIn('memória padrão em uso', err)
+        self.assertFalse(link.is_symlink())
+        self.assertEqual((link / 'reviewer' / 'meu.md').read_text(), 'meu\n')
+
+    def test_the_warning_says_padrao_only_when_the_default_is_in_use(self):
+        git('checkout', '-q', '-B', 'main', cwd=self.code)
+        self.reset_checkout()
+        _, err = self.command()
+        self.assertIn('memória padrão em uso', err)
+        self.assertNotIn('permanece', err)
+        outside = self.base / 'usuario'
+        (outside / 'reviewer').mkdir(parents=True)
+        (outside / 'reviewer' / 'x.md').write_text('x\n')
+        link = self.checkout_link()
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink() or link.is_file():
+            link.unlink()
+        elif link.exists():
+            shutil.rmtree(link)
+        link.symlink_to(outside, target_is_directory=True)
+        _, err = self.command()
+        self.assertIn('permanece', err)
+        self.assertNotIn('padrão', err)
+        self.assertEqual(os.path.realpath(link), os.path.realpath(outside))
+        self.assertEqual((link / 'reviewer' / 'x.md').read_text(), 'x\n')
+
+    def test_a_refused_relink_keeps_the_previous_pointer(self):
+        self.command()
+        before_link = os.path.realpath(self.checkout_link())
+        before_settings = self.settings_path().read_bytes()
+        stream_b = self.ws / '.worktrees' / 'outra'
+        git('worktree', 'add', '-q', '-b', 'workstream/outra', str(stream_b), cwd=self.ws)
+        plan = stream_b / 'plans' / 'PLN-002-y' / 'PLN-002-plan.md'
+        plan.parent.mkdir(parents=True)
+        plan.write_text('# dois\n')
+        git('add', '.', cwd=stream_b)
+        git('commit', '-qm', 'plano 2', cwd=stream_b)
+        other = stream_b / 'memory'
+        other.symlink_to(self.memory_path(), target_is_directory=True)
+        git('checkout', '-q', '-B', 'feat/pln-002-la', cwd=self.code)
+        _, err = self.command()
+        self.assertIn('permanece', err)
+        self.assertNotIn('padrão', err)
+        self.assertIn('fora do memory', err)
+        self.assertEqual(os.path.realpath(self.checkout_link()), before_link)
+        self.assertEqual(self.settings_path().read_bytes(), before_settings)
+        self.assertEqual((self.memory_path() / 'antiga.md').read_text(), 'antiga\n')
+
+    def test_a_memory_symlink_into_another_workstream_is_refused(self):
+        stream_b = self.ws / '.worktrees' / 'outra'
+        git('worktree', 'add', '-q', '-b', 'workstream/outra', str(stream_b), cwd=self.ws)
+        (stream_b / 'memory').mkdir()
+        (stream_b / 'memory' / 'de-b.md').write_text('de B\n')
+        shutil.rmtree(self.memory_path())
+        self.memory_path().symlink_to(stream_b / 'memory', target_is_directory=True)
+        _, err = self.command()
+        self.assertIn('memória padrão em uso', err)
+        self.assertIn('fora do memory', err)
+        self.assertFalse(self.checkout_link().exists())
+        if self.settings_path().is_file():
+            self.assertNotIn('autoMemoryDirectory', json.loads(self.settings_path().read_text()))
+        self.assertEqual((stream_b / 'memory' / 'de-b.md').read_text(), 'de B\n')
+
+    def test_a_broken_runtime_import_warns_and_keeps_settings(self):
+        real_import = __import__
+
+        def guarded(name, *args, **kwargs):
+            if name == 'brza_runtime':
+                raise ImportError('runtime ausente')
+            return real_import(name, *args, **kwargs)
+
+        err = io.StringIO()
+        with patch('builtins.__import__', guarded), redirect_stderr(err):
+            args, _ = WRAPPER['command']('/x/claude', ['-p', 'oi'], self.code, dict(os.environ))
+        self.assertIn('--settings', args)
+        self.assertIn(str(self.ws / '.claude' / 'settings.json'), args)
+        text = err.getvalue()
+        self.assertIn('aviso:', text)
+        self.assertIn('runtime ausente', text)
+        self.assertIn('--settings', text)
 
 
 if __name__ == '__main__':

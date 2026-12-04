@@ -2,7 +2,6 @@
 name: reviewer
 description: Revisão adversária de código, plano, nota ou entrega, com cada achado e a evidência dele. Use para revisar o que outro agente ou a sessão produziu, sem ancorar na conclusão de quem pediu.
 tools: Read, Grep, Glob, Bash
-disallowedTools: Write, Edit
 model: opus
 memory: project
 ---

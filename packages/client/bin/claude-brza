@@ -17,9 +17,11 @@ workspace. No papel `code`, e só nele, liga a memória do checkout ao workstrea
 `autoMemoryDirectory` e o `.claude/agent-memory` — e acrescenta também o `--agents` com os subagentes do .claude/agents
 do workspace (o brza_runtime.agents_json), se houver algum e a chamada não trouxer o `--agents`; no workspace o claude
 já lê o .claude/agents do projeto. Sem workstream resolvível, o `memory` dos subagentes continua e a memória fica no
-`.claude` do projeto: o aviso em stderr diz o caminho, e o lançamento segue. Fora disso — o `--version`, o one-shot
-que o app roda com cwd=/ e qualquer repositório sem ligação —, o claude puro, com os argumentos intactos. Qualquer
-falha de achar o workspace também cai no claude puro, porque o override vale para todo chat do Claude no app.
+`.claude` do projeto: o aviso em stderr diz o caminho, e o lançamento segue. Se o runtime da memória não carrega, o
+aviso diz a falha e o `--settings` continua. Fora disso — o `--version`, o one-shot que o app roda com cwd=/ e
+qualquer repositório sem ligação —, o claude puro, com os argumentos intactos. Qualquer falha de achar o workspace
+também cai no claude puro, e nesse caso o aviso diz que o `--settings` ficou de fora, porque o override vale para
+todo chat do Claude no app.
 
 O claude real é o primeiro `claude` do PATH que não seja este arquivo. Nenhum nome ou caminho de workspace é fixo.
 """
@@ -51,13 +53,13 @@ def workspace_of(cwd: Path, environ):
 
 
 def ensure_memory(cwd: Path, environ):
-    """Liga a memória do papel `code` na raiz do checkout. Falha aqui não tira o --settings."""
+    """Liga a memória do papel `code` na raiz do checkout. Se o runtime não carrega, avisa e o --settings continua."""
     try:
         import brza_runtime
         brza_runtime.ensure_code_memory(brza_runtime.checkout_root(cwd), environ)
     except Exception as e:
-        import brza_runtime
-        print(brza_runtime.project_memory_warning(cwd, None, str(e), default_in_use=False), file=sys.stderr)
+        print(f'aviso: a memória do workstream não foi ligada ({e}); o --settings do workspace continua',
+              file=sys.stderr)
 
 
 def code_agents(workspace: Path):
@@ -101,7 +103,9 @@ def main():
     claude = real_claude()
     try:
         args, env = command(claude, sys.argv[1:], Path.cwd(), dict(os.environ))
-    except Exception:
+    except Exception as e:
+        print(f'aviso: claude-brza não montou o lançamento ({e}); seguindo sem o --settings do workspace',
+              file=sys.stderr)
         args, env = [claude, *sys.argv[1:]], dict(os.environ)
     os.execve(claude, args, env)
 
