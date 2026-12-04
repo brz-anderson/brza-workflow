@@ -135,10 +135,10 @@ brza note ls --status all --sort priority --refresh
 grep -rl '^blocks:' work plans wiki | xargs grep -LE '^status: (done|dropped)'
 
 # Conferir as notas antes de encerrar
-python3 .claude/skills/notes-checker/scripts/check_notes.py
+"${BRZA_PYTHON:-python3}" .claude/skills/notes-checker/scripts/check_notes.py
 
 # Mover ou renomear uma nota, reescrevendo os links nos dois sentidos
-python3 .claude/skills/notes-checker/scripts/move_note.py <origem> <destino> --title "<H1 novo>"
+"${BRZA_PYTHON:-python3}" .claude/skills/notes-checker/scripts/move_note.py <origem> <destino> --title "<H1 novo>"
 ```
 
 ```yaml
@@ -316,7 +316,8 @@ transcrição.
   todas as sessões e todos os trechos até o commit, com o turno em curso: o corrido, com o tempo do agente, o de
   Anderson e a pausa; o custo de API dos turnos e dos subagentes; a CPU e o RSS; os turnos e as sessões; e
   a hora do fim, no "até". Cada commit do worklog a reescreve. Sem sessão, a seção não é escrita. O
-  `python3 scripts/summarize_measurements.py --by-task` dá o mesmo número, na tabela que compara as tarefas.
+  `"${BRZA_PYTHON:-python3}" scripts/summarize_measurements.py --by-task` dá o mesmo número, na tabela que compara as
+  tarefas.
 - **Três testes de corte abrem arquivo novo:** mudou o assunto, virou outro dia, ou o que se decidiu vai para
   `decisions/`.
 - **O plano de implementação aceito abre o worklog**, quando houve um: seção `## Plano aceito em AAAA-MM-DD`,

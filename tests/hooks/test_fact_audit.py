@@ -862,9 +862,9 @@ class SettingsTest(unittest.TestCase):
         (group,) = settings["hooks"]["SubagentStop"]
         commands = [(h["command"], h["timeout"]) for h in group["hooks"]]
         self.assertEqual(len(commands), 2)
-        self.assertIn('measure.py" subagent || true', commands[0][0])
-        self.assertEqual(commands[1], ('${BRZA_PYTHON:-python3} "${BRZA_WORKSPACE:-$CLAUDE_PROJECT_DIR}'
-                                       '/.claude/hooks/fact_audit.py" stop || true', 10))
+        self.assertIn('python.sh" measure.py subagent || true', commands[0][0])
+        self.assertEqual(commands[1], ('sh "${BRZA_WORKSPACE:-$CLAUDE_PROJECT_DIR}/.claude/hooks/python.sh" '
+                                       'fact_audit.py stop || true', 10))
 
 
 if __name__ == "__main__":

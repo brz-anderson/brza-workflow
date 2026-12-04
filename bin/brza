@@ -1,0 +1,38 @@
+#!/bin/sh
+# O `brza <sub>` no Windows: roda o `brza-<sub>` do PATH com o Python que responde. No macOS, o `brza` é o CLI do app,
+# que já despacha para o `brza-<sub>`, e o `brza install` não liga este arquivo lá.
+#
+#   brza <subcomando> [argumentos]
+#
+# O Python, na ordem do .claude/hooks/python.sh do núcleo: a BRZA_PYTHON, sem sonda; senão o python3, se
+# `python3 -c ''` sai com 0 (no Windows, o python3 do PATH costuma ser o atalho da Microsoft Store, que sai com 49);
+# senão o python. O PYTHONUTF8=1 põe a leitura, a escrita e a saída em UTF-8, e não no cp1252 do console.
+
+[ $# -gt 0 ] || { echo "uso: brza <subcomando> [argumentos]" >&2; exit 2; }
+sub=$1
+shift
+# O subcomando é só letras minúsculas, números e hífen. O comando é o brza-<sub> do PATH.
+case $sub in
+  ''|*[!a-z0-9-]*|-*|*-)
+    echo "brza: subcomando desconhecido: $sub" >&2
+    exit 2
+    ;;
+esac
+cmd=$(command -v "brza-$sub") || { echo "brza: subcomando desconhecido: $sub (sem brza-$sub no PATH)" >&2; exit 2; }
+
+if [ -n "$BRZA_PYTHON" ]; then
+  py=$BRZA_PYTHON
+elif python3 -c '' </dev/null >/dev/null 2>&1; then
+  py=python3
+elif python -c '' </dev/null >/dev/null 2>&1; then
+  py=python
+else
+  echo "brza: nenhum Python responde; defina a BRZA_PYTHON com o caminho de um Python 3.10 ou mais" >&2
+  exit 127
+fi
+
+# O brza-<sub> do ~/.local/bin, no Windows, é o sh que o brza install escreve: ele mesmo escolhe o Python
+case $(head -n 1 "$cmd") in
+  *python*) PYTHONUTF8=1 exec "$py" "$cmd" "$@" ;;
+  *) PYTHONUTF8=1 exec "$cmd" "$@" ;;
+esac

@@ -1485,6 +1485,105 @@ class TaskCommitTest(NoteFixture):
         self.assertEqual(self.events()[-1]['commit'], git('rev-parse', 'HEAD', cwd=self.tree))
 
 
+class WorklogGateTest(NoteFixture):
+    """A trava de worklog do `brza note commit`: o -plan.md aberto não recebe commit num dia novo depois de commits
+    sem a linha do dia no `## Worklogs`, nem passa de PLAN_COMMITS_WITHOUT_WORKLOG commits hoje sem a linha de hoje."""
+
+    PLAN = 'plans/PLN-002-trava/PLN-002-plan.md'
+    LIMIT = GLOBALS['PLAN_COMMITS_WITHOUT_WORKLOG']
+
+    def plan_text(self, status: str = 'in_progress', lines: tuple[str, ...] = (), step: int = 0) -> str:
+        worklogs = ''.join(f'- {day} — avançou.\n  [O dia](../../work/worklogs/{day}-dia.md)\n' for day in lines)
+        return (f'---\nstatus: {status}\nphase: execution\n---\n\n# PLN-002: Trava\n\n- **Retomar:** passo {step}\n\n'
+                f'## Worklogs\n\n{worklogs}')
+
+    def commit_plan(self, day: str, count: int = 1, **text):
+        """`count` commits do plano com a data de autor ao meio-dia de `day`, direto no git, como a sessão faria."""
+        path = self.tree / self.PLAN
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(count):
+            self.step = getattr(self, 'step', 0) + 1
+            path.write_text(self.plan_text(step=self.step, **text))
+            git('add', self.PLAN, cwd=self.tree)
+            subprocess.run(['git', '-C', str(self.tree), 'commit', '-q', '-m', f'docs: passo {self.step}'], check=True,
+                           capture_output=True, env={**os.environ, 'GIT_AUTHOR_DATE': f'{day}T12:00:00'})
+
+    def commit_now(self, **text) -> tuple[int, str]:
+        """O commit pelo `brza note commit`, hoje (o TODAY do fixture)."""
+        self.step = getattr(self, 'step', 0) + 1
+        (self.tree / self.PLAN).write_text(self.plan_text(step=self.step, **text))
+        return self.run_note('commit', self.PLAN, '-m', 'docs: agora', '--no-push')
+
+    def test_the_tenth_commit_of_the_day_passes(self):
+        self.commit_plan(TODAY.isoformat(), self.LIMIT - 1)
+        code, out = self.commit_now()
+        self.assertEqual(code, 0, out)
+
+    def test_the_eleventh_commit_of_the_day_without_todays_line_is_refused(self):
+        self.commit_plan(TODAY.isoformat(), self.LIMIT)
+        head = git('rev-parse', 'HEAD', cwd=self.tree)
+        code, out = self.commit_now()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f'este seria o commit {self.LIMIT + 1} do PLN-002 hoje', out)
+        self.assertIn('close-task', out)
+        self.assertEqual(git('rev-parse', 'HEAD', cwd=self.tree), head)
+
+    def test_a_new_day_after_commits_without_their_line_is_refused(self):
+        self.commit_plan('2026-10-27')
+        code, out = self.commit_now()
+        self.assertEqual(code, 1, out)
+        self.assertIn('recebeu commit em 2026-10-27 sem a linha desse dia', out)
+
+    def test_todays_line_in_the_worklogs_lets_every_commit_through(self):
+        self.commit_plan('2026-10-27')
+        self.commit_plan(TODAY.isoformat(), self.LIMIT + 2)
+        code, out = self.commit_now(lines=(TODAY.isoformat(),))
+        self.assertEqual(code, 0, out)
+
+    def test_only_the_commits_after_the_last_line_count(self):
+        self.commit_plan('2026-10-27', self.LIMIT + 5, lines=('2026-10-27',))
+        code, out = self.commit_now(lines=('2026-10-27',))
+        self.assertEqual(code, 0, out)
+
+    def test_a_closed_plan_is_not_gated(self):
+        self.commit_plan('2026-10-27', status='done')
+        code, out = self.commit_now(status='done')
+        self.assertEqual(code, 0, out)
+
+    def commit_at(self, author: str):
+        path = self.tree / self.PLAN
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.step = getattr(self, 'step', 0) + 1
+        path.write_text(self.plan_text(step=self.step))
+        git('add', self.PLAN, cwd=self.tree)
+        subprocess.run(['git', '-C', str(self.tree), 'commit', '-q', '-m', f'docs: passo {self.step}'], check=True,
+                       capture_output=True, env={**os.environ, 'GIT_AUTHOR_DATE': author, 'GIT_COMMITTER_DATE': author})
+
+    def test_an_afternoon_commit_is_the_same_day_in_sao_paulo_and_utc(self):
+        self.commit_at('2026-10-28T15:00:00-03:00')
+        for zone in ('UTC', 'America/Sao_Paulo'):
+            with patch.dict(os.environ, {'TZ': zone}):
+                self.assertEqual(GLOBALS['plan_commit_days'](self.tree, self.PLAN), ['2026-10-28'], zone)
+                self.assertIsNone(GLOBALS['worklog_gate'](self.tree, [self.PLAN]), zone)
+
+    def test_a_utc_dawn_commit_is_the_previous_day_in_sao_paulo(self):
+        self.commit_at('2026-10-28T01:30:00+00:00')
+        with patch.dict(os.environ, {'TZ': 'UTC'}):
+            self.assertEqual(GLOBALS['plan_commit_days'](self.tree, self.PLAN), ['2026-10-28'])
+            self.assertIsNone(GLOBALS['worklog_gate'](self.tree, [self.PLAN]))
+        with patch.dict(os.environ, {'TZ': 'America/Sao_Paulo'}):
+            self.assertEqual(GLOBALS['plan_commit_days'](self.tree, self.PLAN), ['2026-10-27'])
+            refusal = GLOBALS['worklog_gate'](self.tree, [self.PLAN])
+        self.assertIn('2026-10-27', refusal)
+        self.assertIn('dia virou', refusal)
+
+    def test_a_commit_without_the_plan_is_not_gated(self):
+        self.commit_plan('2026-10-27')
+        (self.tree / 'work' / 'issues').mkdir(parents=True, exist_ok=True)
+        (self.tree / 'work' / 'issues' / 'a.md').write_text('texto\n')
+        code, out = self.run_note('commit', 'work/issues/a.md', '-m', 'docs: a', '--no-push')
+        self.assertEqual(code, 0, out)
+
 
 class NoteEnvironmentIsolationTest(NoteFixture):
     """X9 do PLN-012: o ambiente da sessão que roda a suíte (BRZA_WORKSPACE, CLAUDE_CODE_SESSION_ID…) não chega ao

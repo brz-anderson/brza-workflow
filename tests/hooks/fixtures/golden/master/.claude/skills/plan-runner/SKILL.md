@@ -96,8 +96,8 @@ commit`, sem PR, com a identidade do `brz-anderson`.
 
 1. **Grave só os caminhos da tarefa**: o plano dela, o worklog dela e, ao abrir `PLN`, a linha "Último PLN usado" do
    `plans/README.md`, que sobe na `master`, num commit próprio, antes de gravar o plano. O `phase` e o `status` saem do mapa de lá. Confira com o checador, de
-   qualquer diretório do workspace — `python3 ${CLAUDE_SKILL_DIR}/../notes-checker/scripts/check_notes.py` — antes de
-   commitar.
+   qualquer diretório do workspace —
+   `"${BRZA_PYTHON:-python3}" ${CLAUDE_SKILL_DIR}/../notes-checker/scripts/check_notes.py` — antes de commitar.
 2. **O que é de outra tarefa, esta sessão não executa** — outro plano, o trabalho de outra issue, o passo de código que
    roda no `brza-studio`. Grava só o pedido, numa issue ou numa linha no `Retomar` do plano dono, e a outra tarefa abre
    sessão nova. O pedido leva o passo, os arquivos, o `D` e o que as rodadas decidiram, citado como foi respondido.
@@ -105,8 +105,8 @@ commit`, sem PR, com a identidade do `brz-anderson`.
    outra sessão, entra no plano sem perguntar de novo. Só a nota de `work/decisions/` passa pela confirmação de Anderson,
    na sessão que a grava.
 
-Quando gravar está em cada operação: a rodada ao fechar, a evidência com o commit que fecha os passos, e o worklog da
-sessão, a linha dele no `## Worklogs`, o `Retomar` e o `phase` no fim da sessão.
+Quando gravar está em cada operação: a rodada ao fechar, a evidência com o commit que fecha os passos, o `Retomar` em
+todo commit do plano, e o worklog do dia, a linha dele no `## Worklogs` e o `phase` ao fechar a tarefa.
 
 ## O nome, a pasta e os IDs
 

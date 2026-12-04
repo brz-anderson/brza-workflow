@@ -199,6 +199,7 @@ class CloudRuntimeTest(unittest.TestCase):
         base = {
             'PATH': str(self.tmp / 'bin') + os.pathsep + os.environ.get('PATH', '/usr/bin:/bin'),
             'HOME': str(self.tmp / 'real-home'),
+            'USERPROFILE': str(self.tmp / 'real-home'),
             'BRZA_FAKE_CAPTURE': str(self.tmp / 'capture.json'),
             'BRZA_FAKE_BEHAVIOR': 'ok',
             'BRZA_FAKE_SESSION': 'sess-p7',
@@ -849,12 +850,12 @@ class CloudRuntimeTest(unittest.TestCase):
 
     def test_brza_key_stays_out_of_argv_parent_env_and_session_output(self):
         sentinel = 'brza-sentinel-not-a-key'
-        touched = ('HOME', 'PATH', 'BRZA_CURSOR_API_KEY', 'CURSOR_API_KEY',
+        touched = ('HOME', 'USERPROFILE', 'PATH', 'BRZA_CURSOR_API_KEY', 'CURSOR_API_KEY',
                    'BRZA_FAKE_CAPTURE', 'BRZA_FAKE_BEHAVIOR', 'BRZA_FAKE_SESSION',
                    'CURSOR_CONVERSATION_ID')
         saved = {name: os.environ.get(name) for name in touched}
         try:
-            os.environ['HOME'] = str(self.tmp / 'real-home')
+            os.environ['HOME'] = os.environ['USERPROFILE'] = str(self.tmp / 'real-home')
             os.environ['PATH'] = str(self.tmp / 'bin') + os.pathsep + (saved['PATH'] or '/usr/bin:/bin')
             os.environ['BRZA_CURSOR_API_KEY'] = sentinel
             os.environ.pop('CURSOR_API_KEY', None)

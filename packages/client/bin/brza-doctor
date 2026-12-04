@@ -5,8 +5,13 @@
       ERRO  identidade: git var GIT_AUTHOR_IDENT ou GIT_COMMITTER_IDENT não é o `[author].email` do manifesto do workspace
             (ou, sem ele, o `git config user.email`)
       ERRO  medição: o .claude/settings.json do workspace sem o measure.py, ou BRZA_WORKSPACE fora do ambiente
+      ERRO  python dos hooks: nenhum Python dos hooks do núcleo responde, na ordem do .claude/hooks/python.sh (a
+            BRZA_PYTHON; senão o python3 e o python) — no Windows, o python3 do PATH é o atalho da Microsoft Store
+      AVISO python dos hooks: o workspace liga os hooks e não tem o .measurements/, que nenhum hook gravou; ou o python3
+            não responde e falta a BRZA_PYTHON, que os comandos da norma ("${BRZA_PYTHON:-python3}") usam
       ERRO  links: algum brza-* do checkout do brza-workflow (bin/ e packages/client/bin/) ou do scripts/brza/ do workspace
-            sem o link certo em ~/.local/bin, ou link brza-* sem alvo (o link_state do brza-install)
+            sem o link certo em ~/.local/bin, ou link brza-* sem alvo (o link_state do brza-install). No Windows, o
+            `brza` do bin/ entra na mesma conferência.
       ERRO  registro: o workspace do cwd com `[code].path` e sem entrada no ~/.config/brza/workspaces.toml, o registro
             ilegível, ou um código ligado a dois workspaces
       ERRO  chat: o agentCmdOverrides.claude do app não é o ~/.local/bin/claude-brza, ou o link dele falta
@@ -122,6 +127,49 @@ def measurement() -> dict:
     return result('ok', 'medição', f'o measure.py está no settings.json, e BRZA_WORKSPACE={os.environ["BRZA_WORKSPACE"]}')
 
 
+def python_answers(command: str) -> bool:
+    """O `<command> -c ''` sai com 0. O atalho da Microsoft Store, que é o python3 do PATH no Windows, sai com 49."""
+    try:
+        return subprocess.run([command, '-c', ''], stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=15).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def hooks_python() -> dict:
+    """O Python que os hooks do núcleo rodam responde, na ordem do `.claude/hooks/python.sh`, e o workspace com hooks já
+    tem o `.measurements/`. Antes do `brza sync` que traz o python.sh, o comando é o antigo: a BRZA_PYTHON ou o python3."""
+    check = 'python dos hooks'
+    root = runtime.require_workspace()
+    try:
+        hooks = json.loads((root / '.claude' / 'settings.json').read_text(encoding='utf-8')).get('hooks') or {}
+    except (OSError, ValueError):
+        hooks = {}
+    commands = [h.get('command', '') for groups in hooks.values() for g in groups for h in g.get('hooks', [])]
+    if not any('.claude/hooks/' in c for c in commands):
+        return result('ok', check, 'o settings.json do workspace não liga hook do núcleo')
+    through_sh = any('/.claude/hooks/python.sh' in c for c in commands)
+    chosen = os.environ.get('BRZA_PYTHON', '').strip()
+    candidates = [chosen] if chosen else ['python3', 'python'] if through_sh else ['python3']
+    python = next((c for c in candidates if python_answers(c)), None)
+    if python is None:
+        fix = ('defina a BRZA_PYTHON com o caminho de um Python 3.9 ou mais, no ambiente que abre o Claude Code; no '
+               'Windows, o python3 do PATH costuma ser o atalho da Microsoft Store')
+        return result('ERRO', check, f'nenhum Python dos hooks responde ({", ".join(candidates)}): a medição, a trava do '
+                      '/compact e a auditoria dos fatos não rodam', fix if through_sh else f'{fix}; e rode o brza sync, '
+                      'que traz o .claude/hooks/python.sh')
+    if not (root / '.measurements').is_dir():
+        return result('AVISO', check, f'o {python} responde, mas {root / ".measurements"} não existe: nenhum hook mediu',
+                      'abra uma sessão do Claude Code no workspace e rode o brza doctor de novo; se a pasta não aparecer, '
+                      'os hooks não estão rodando')
+    if not chosen and python != 'python3':
+        return result('AVISO', check, f'os hooks rodam com o {python}, mas o python3 não responde, e os comandos da norma, '
+                      '"${BRZA_PYTHON:-python3}", caem nele sem a BRZA_PYTHON',
+                      f'defina BRZA_PYTHON={python} no ambiente que abre o Claude Code (no Windows, nas variáveis de '
+                      'ambiente do usuário)')
+    return result('ok', check, f'os hooks rodam com o {python}, e o .measurements/ existe')
+
+
 def dangling() -> list[str]:
     """Os brza-* de ~/.local/bin que são link sem alvo."""
     return sorted(p.name for p in runtime.LOCAL_BIN.glob('brza-*') if p.is_symlink() and not p.exists())
@@ -129,7 +177,8 @@ def dangling() -> list[str]:
 
 def links() -> dict:
     """Os links do núcleo (--all), do cliente (--client) e do scripts/brza/ do workspace (--local), cada nome com o
-    comando que o conserta. O nome do núcleo ou do cliente vale mais que o do mesmo nome no scripts/brza/ do workspace."""
+    comando que o conserta. O nome do núcleo ou do cliente vale mais que o do mesmo nome no scripts/brza/ do workspace.
+    No Windows, o `brza` do bin/ entra junto com o --all."""
     groups = [('--all', core_dir()), ('--client', client_dir())]
     local = runtime.WORKSPACE / 'scripts' / 'brza' if runtime.WORKSPACE else None
     if local and local.is_dir():
@@ -141,12 +190,15 @@ def links() -> dict:
     for flag, folder in groups:
         if not folder.is_dir():
             continue
-        for name in commands(folder):
+        names = [(name, folder / name) for name in commands(folder)]
+        if flag == '--all':
+            names += list(INSTALL['dispatcher']())
+        for name, source in names:
             if name in seen:
                 continue
             seen.add(name)
             total += 1
-            if (state := link_state(name, folder / name)) != 'ok':
+            if (state := link_state(name, source)) != 'ok':
                 bad[name] = state
                 if flag not in flags:
                     flags.append(flag)
@@ -267,8 +319,8 @@ def app_age() -> dict:
     return result('AVISO', 'app', f'{version} está {behind} commits atrás da origin/master ({tip[:12]})', fix)
 
 
-CHECKS = (identity, measurement, links, registry, chat, pnpm, dev_profile, app_age)
-NAMES = {'identity': 'identidade', 'measurement': 'medição', 'links': 'links', 'registry': 'registro', 'chat': 'chat', 'pnpm': 'pnpm',
+CHECKS = (identity, measurement, hooks_python, links, registry, chat, pnpm, dev_profile, app_age)
+NAMES = {'identity': 'identidade', 'measurement': 'medição', 'hooks_python': 'python dos hooks', 'links': 'links', 'registry': 'registro', 'chat': 'chat', 'pnpm': 'pnpm',
          'dev_profile': 'perfil', 'app_age': 'app'}
 
 

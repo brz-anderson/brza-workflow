@@ -64,9 +64,12 @@ class InstallCase(unittest.TestCase):
         for name in ('brza-app', 'brza-tree'):
             make_exec(self.local / name)
         for p in (patch.object(runtime, 'LOCAL_BIN', self.bin),
-                  patch.dict(os.environ, {'BRZA_WORKFLOW': str(self.workflow)})):
+                  patch.dict(os.environ, {'BRZA_WORKFLOW': str(self.workflow)}),
+                  patch.dict(INSTALL['main'].__globals__, {'WINDOWS': self.WINDOWS})):
             p.start()
             self.addCleanup(p.stop)
+
+    WINDOWS = False  # o link simbólico; a WindowsTest troca pelo sh com a marca
 
     def run_main(self, *argv):
         """(código, stdout, stderr) do main; o sys.exit com texto vira código 1 e a mensagem em stderr."""
@@ -312,7 +315,7 @@ class LocalScriptTest(InstallCase):
         make_exec(self.script, f'#!{sys.executable}\n{LOCAL_HEADER}print(runtime.__file__)\n')
 
     def run_script(self, env: dict):
-        base = {'HOME': str(self.base), 'BRZA_REGISTRY': '/nonexistent/x.toml', 'PATH': f'{self.bin}:/usr/bin:/bin',
+        base = {'HOME': str(self.base), 'USERPROFILE': str(self.base), 'BRZA_REGISTRY': '/nonexistent/x.toml', 'PATH': f'{self.bin}:/usr/bin:/bin',
                 'PYTHONDONTWRITEBYTECODE': '1'}
         return subprocess.run([str(self.script)], capture_output=True, text=True, cwd=str(self.base),
                               env={**base, **env})
@@ -338,7 +341,8 @@ class ProcessTest(unittest.TestCase):
         self.home = Path(temp.name).resolve()
         self.env = {**{k: v for k, v in os.environ.items() if k not in ('BRZA_WORKFLOW', 'BRZA_WORKSPACE', 'ORCA_USER_DATA_PATH',
                                                          'ORCA_CLI_COMMAND')},
-                    'HOME': str(self.home), 'BRZA_REGISTRY': str(self.home / 'registro.toml'),
+                    # no Windows o Path.home() lê o USERPROFILE, e só o HOME deixava o install no ~/.local/bin real
+                    'HOME': str(self.home), 'USERPROFILE': str(self.home), 'BRZA_REGISTRY': str(self.home / 'registro.toml'),
                     'PYTHONDONTWRITEBYTECODE': '1'}
 
     def run_install(self, *argv):
@@ -376,6 +380,148 @@ class ProcessTest(unittest.TestCase):
         r = subprocess.run([str(link), '--help'], capture_output=True, text=True, cwd=str(self.home), env=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('serve', r.stdout)
+
+
+class WindowsTest(InstallCase):
+    """No Windows, o link é um sh com a marca do alvo, que roda o alvo Python com o Python que responde: o shebang
+    `/usr/bin/env python3` cai no atalho da Microsoft Store. O `--all` liga também o `brza` do bin/."""
+
+    WINDOWS = True
+
+    def setUp(self):
+        super().setUp()
+        make_exec(self.core / 'brza', '#!/bin/sh\necho despacho\n')
+        make_exec(self.core / 'brza-note', '#!/usr/bin/env python3\nimport sys\nprint("nota", *sys.argv[1:])\n')
+
+    def test_all_writes_a_marked_sh_for_each_command_and_links_the_dispatcher(self):
+        code, out, err = self.run_main('--all')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.linked(), ['brza', 'brza-install', 'brza-note', 'brza-where'])
+        for name in self.linked():
+            link = self.bin / name
+            self.assertFalse(link.is_symlink(), name)
+            self.assertEqual(INSTALL['wrapper_target'](link), (self.core / name).resolve().as_posix())
+        note = (self.bin / 'brza-note').read_text(encoding='utf-8')
+        self.assertIn('BRZA_PYTHON', note)
+        self.assertIn('PYTHONUTF8=1', note)
+        self.assertNotIn('BRZA_PYTHON', (self.bin / 'brza').read_text(encoding='utf-8'))  # o alvo sh roda direto
+
+    def test_a_second_all_finds_everything_ok(self):
+        self.run_main('--all')
+        code, out, _ = self.run_main('--all')
+        self.assertEqual(code, 0)
+        self.assertIn(f'{self.bin / "brza-note"} já aponta para', out)
+
+    def test_an_old_symlink_is_refused_and_the_relink_turns_it_into_the_sh(self):
+        self.bin.mkdir(parents=True)
+        (self.bin / 'brza-note').symlink_to(self.core / 'brza-note')
+        code, _, err = self.run_main('--all')
+        self.assertEqual(code, 1)
+        self.assertIn('por link, que no Windows vira o sh do brza install', err)
+        code, _, err = self.run_main('--all', '--relink')
+        self.assertEqual(code, 0, err)
+        self.assertFalse((self.bin / 'brza-note').is_symlink())
+
+    def test_a_file_without_the_mark_is_never_overwritten(self):
+        self.bin.mkdir(parents=True)
+        (self.bin / 'brza-note').write_text('#!/bin/sh\necho meu\n')
+        code, _, err = self.run_main('--all', '--relink')
+        self.assertEqual(code, 1)
+        self.assertIn('não é um link', err)
+        self.assertEqual((self.bin / 'brza-note').read_text(), '#!/bin/sh\necho meu\n')
+
+    def test_the_dispatcher_stays_out_off_windows(self):
+        with patch.dict(INSTALL['main'].__globals__, {'WINDOWS': False}):
+            self.run_main('--all')
+        self.assertNotIn('brza', self.linked())
+
+    @unittest.skipUnless(shutil.which('sh'), 'sem sh no PATH')
+    def test_the_sh_runs_the_python_target_with_brza_python(self):
+        self.run_main('--all')
+        env = {**os.environ, 'BRZA_PYTHON': sys.executable.replace('\\', '/')}
+        r = subprocess.run([shutil.which('sh'), str(self.bin / 'brza-note'), 'commit', 'x'], capture_output=True,
+                           text=True, env=env, timeout=60)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, 'nota commit x'), r.stderr)
+
+    def test_shell_metacharacters_in_the_checkout_path_stay_literal(self):
+        folder = self.base / 'ws-$(touch PWNED)'
+        folder.mkdir()
+        source = folder / 'brza-note'
+        source.write_text('#!/usr/bin/env python3\nprint("ok")\n')
+        text = INSTALL['wrapper_text']('brza-note', source)
+        wrap = self.base / 'wrap.sh'
+        wrap.write_text(text)
+        env = {**os.environ, 'BRZA_PYTHON': sys.executable}
+        ran = subprocess.run(['sh', str(wrap)], cwd=self.base, capture_output=True, text=True, env=env, timeout=30)
+        self.assertFalse((self.base / 'PWNED').exists(), text)
+        self.assertEqual((ran.returncode, ran.stdout.strip()), (0, 'ok'), ran.stderr)
+
+    def test_a_quote_in_the_checkout_path_does_not_break_the_wrapper(self):
+        folder = self.base / 'aspas"aqui'
+        folder.mkdir()
+        source = folder / 'brza-note'
+        source.write_text('#!/usr/bin/env python3\nprint("ok")\n')
+        text = INSTALL['wrapper_text']('brza-note', source)
+        wrap = self.base / 'wrap.sh'
+        wrap.write_text(text)
+        env = {**os.environ, 'BRZA_PYTHON': sys.executable}
+        ran = subprocess.run(['sh', str(wrap)], cwd=self.base, capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual((ran.returncode, ran.stdout.strip()), (0, 'ok'), ran.stderr)
+
+    def test_the_failure_line_does_not_run_the_command_name(self):
+        text = INSTALL['wrapper_text']('$(touch NAMEPWN)', self.core / 'brza-note')
+        bindir = self.base / 'nopy'
+        bindir.mkdir()
+        for name in ('python3', 'python'):
+            stub = bindir / name
+            stub.write_text('#!/bin/sh\nexit 49\n')
+            stub.chmod(0o755)
+        wrap = self.base / 'fail.sh'
+        wrap.write_text(text)
+        env = {key: value for key, value in os.environ.items() if key != 'BRZA_PYTHON'}
+        env['PATH'] = str(bindir)
+        ran = subprocess.run([shutil.which('sh'), str(wrap)], cwd=self.base, capture_output=True, text=True,
+                             env=env, timeout=30)
+        self.assertEqual(ran.returncode, 127, ran.stderr)
+        self.assertFalse((self.base / 'NAMEPWN').exists(), text)
+        self.assertIn('nenhum Python responde', ran.stderr)
+
+    def test_a_newline_in_the_checkout_path_is_refused(self):
+        folder = self.base / 'quebra\nlinha'
+        folder.mkdir()
+        source = folder / 'brza-note'
+        source.write_text('#!/usr/bin/env python3\n')
+        with self.assertRaises(ValueError):
+            INSTALL['wrapper_text']('brza-note', source)
+
+
+class DispatcherTest(unittest.TestCase):
+    """O `bin/brza` só roda um brza-<nome> do PATH. Um argumento com barra não é caminho."""
+
+    def test_a_slash_does_not_run_the_named_file(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name)
+        nest = base / 'brza-'
+        nest.mkdir()
+        evil = nest / 'evil'
+        evil.write_text('#!/bin/sh\necho RAN_EVIL\n')
+        evil.chmod(0o755)
+        env = {'PATH': '/usr/bin:/bin'}
+        ran = subprocess.run(['sh', str(BIN / 'brza'), '/evil'], cwd=base, capture_output=True, text=True, env=env)
+        self.assertEqual(ran.returncode, 2, ran.stdout + ran.stderr)
+        self.assertNotIn('RAN_EVIL', ran.stdout)
+
+    def test_a_real_subcommand_still_runs(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        bindir = Path(temp.name)
+        note = bindir / 'brza-note'
+        note.write_text('#!/bin/sh\necho nota "$@"\n')
+        note.chmod(0o755)
+        env = {'PATH': f'{bindir}:/usr/bin:/bin'}
+        ran = subprocess.run(['sh', str(BIN / 'brza'), 'note', 'commit'], capture_output=True, text=True, env=env)
+        self.assertEqual((ran.returncode, ran.stdout.strip()), (0, 'nota commit'), ran.stderr)
 
 
 if __name__ == '__main__':

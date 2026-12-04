@@ -18,7 +18,8 @@ check_notes.py aceita) não é reescrito aqui: o rótulo e o caminho dele mudam 
 move_note.py rodado no worktree dele, e quem aponta de fora para a nota movida acusa `unresolved-link` até lá.
 
 Uso:
-  python3 .claude/skills/notes-checker/scripts/move_note.py <origem> <destino> [--title "H1 novo"] [--root DIR] [--dry-run]
+  "${BRZA_PYTHON:-python3}" .claude/skills/notes-checker/scripts/move_note.py <origem> <destino> [--title "H1 novo"]
+      [--root DIR] [--dry-run]
 """
 
 from __future__ import annotations

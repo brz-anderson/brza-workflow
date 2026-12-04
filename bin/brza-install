@@ -20,6 +20,11 @@
                                 que não é link
   --dry-run                     diz o que faria, sem fazer
 
+No Windows, cada link é um sh com a marca `# brza install: <alvo>` na segunda linha, que roda o alvo Python com a
+BRZA_PYTHON, ou com o python3 ou o python que responde, e com o PYTHONUTF8=1: o shebang `/usr/bin/env python3` cai no
+atalho da Microsoft Store. O `--all` liga também o `brza` do bin/, o despacho do `brza <sub>`, que no macOS é o CLI do
+app. O link simbólico que já existia se troca com o --relink.
+
 O checkout é o da BRZA_WORKFLOW, ou o deste arquivo. Um por máquina, e o principal: o link para um worktree quebra
 quando ele some, e o comando avisa. Antes de ligar, confere tudo e recusa de uma vez o que já existe e aponta para outro
 lugar, sem ligar nada. O mesmo nome vindo de dois lugares na mesma chamada também é recusa.
@@ -38,6 +43,7 @@ Para desfazer: apague o link e esvazie o comando do Claude em Configurações �
 """
 import argparse
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -49,6 +55,12 @@ CHAT_COMMAND = 'claude-brza'
 RUN = 'brza-run'
 SESSIONS = 'brza-sessions'
 NOT_A_LINK = 'não é um link'
+# No Windows, o link vira um sh que roda o alvo: o shebang `/usr/bin/env python3` cai no atalho da Microsoft Store, que
+# sai com 49. O sh leva na segunda linha a marca com o alvo, que o link_state lê no lugar do readlink. O `brza <sub>`,
+# que no macOS é o CLI do app, no Windows é o `bin/brza` do checkout, ligado junto com o `--all`.
+WINDOWS = os.name == 'nt'
+WRAPPER_MARK = '# brza install: '
+DISPATCHER = 'brza'
 
 
 def workflow_root() -> Path:
@@ -70,7 +82,15 @@ def mcp_dir() -> Path:
 
 def commands(folder: Path) -> list[str]:
     """Todo brza-* executável de `folder`."""
-    return sorted(p.name for p in folder.glob('brza-*') if p.is_file() and os.access(p, os.X_OK))
+    return sorted(p.name for p in folder.glob('brza-*') if p.is_file() and executable(p))
+
+
+def executable(path: Path) -> bool:
+    """O bit de execução; no Windows, onde o os.access diz sim a todo arquivo, o arquivo que abre com `#!`."""
+    if not WINDOWS:
+        return os.access(path, os.X_OK)
+    with open(path, 'rb') as f:
+        return f.read(2) == b'#!'
 
 
 def expected_links() -> list[tuple[str, Path]]:
@@ -80,14 +100,67 @@ def expected_links() -> list[tuple[str, Path]]:
     for folder in (core_dir(), client_dir(), mcp_dir()):
         if folder.is_dir():
             out += [(name, folder / name) for name in commands(folder)]
+    out += dispatcher()
     if (client_dir() / CHAT_COMMAND).is_file():
         out.append((CHAT_COMMAND, client_dir() / CHAT_COMMAND))
     return out
 
 
+def shell_token(text: str) -> str:
+    """Um argumento de sh entre aspas simples. Aspas, cifrão e crase ficam literais; quebra de linha não cabe no sh."""
+    if any(ch in text for ch in '\n\r\0'):
+        raise ValueError('o caminho do brza install não cabe numa linha')
+    return shlex.quote(text)
+
+
+def wrapper_text(name: str, source: Path) -> str:
+    """O sh que, no Windows, fica no lugar do link: roda o alvo Python com o Python que responde, na ordem do
+    `.claude/hooks/python.sh`, e o alvo sh direto. O caminho vai entre aspas simples."""
+    target = source.resolve().as_posix()
+    quoted = shell_token(target)
+    head = f'#!/bin/sh\n{WRAPPER_MARK}{target}\n# Escrito pelo brza install no Windows, no lugar do link.\n'
+    with open(source, encoding='utf-8', errors='replace') as f:
+        python = 'python' in f.readline()
+    if not python:
+        return head + f'exec {quoted} "$@"\n'
+    return head + (
+        '# O Python: a BRZA_PYTHON; senão o python3 que responde (o do PATH pode ser o atalho da Microsoft Store); senão\n'
+        '# o python. O PYTHONUTF8=1 tira o cp1252 da leitura, da escrita e da saída.\n'
+        f'[ -n "$BRZA_PYTHON" ] && PYTHONUTF8=1 exec "$BRZA_PYTHON" {quoted} "$@"\n'
+        'for py in python3 python; do\n'
+        f'  "$py" -c \'\' </dev/null >/dev/null 2>&1 && PYTHONUTF8=1 exec "$py" {quoted} "$@"\n'
+        'done\n'
+        f'echo {shell_token(name + ": nenhum Python responde; defina a BRZA_PYTHON")} >&2\n'
+        'exit 127\n')
+
+
+def wrapper_target(link: Path) -> str | None:
+    """O alvo que a marca do sh do brza install guarda, ou None quando o arquivo não é um desses sh."""
+    try:
+        with open(link, encoding='utf-8', errors='replace') as f:
+            head = [f.readline() for _ in range(2)]
+    except OSError:
+        return None
+    return head[1][len(WRAPPER_MARK):].strip() if head[1].startswith(WRAPPER_MARK) else None
+
+
+def dispatcher() -> list[tuple[str, Path]]:
+    """O `brza` do checkout, só no Windows; no macOS, o `brza` é o CLI do app, que um link em ~/.local/bin sombrearia."""
+    source = core_dir() / DISPATCHER
+    return [(DISPATCHER, source)] if WINDOWS and source.is_file() else []
+
+
 def link_state(name: str, source: Path) -> str:
-    """'ok' (aponta para `source`), 'ausente', 'aponta para <onde>' ou 'não é um link'."""
+    """'ok' (aponta para `source`), 'ausente', 'aponta para <onde>' ou 'não é um link'. No Windows, o link certo é o sh
+    do brza install com a marca do alvo, e o link simbólico, mesmo para o alvo certo, se troca com o --relink."""
     link = runtime.LOCAL_BIN / name
+    if WINDOWS and link.is_symlink():
+        return f'aponta para {os.path.realpath(link)} por link, que no Windows vira o sh do brza install'
+    if WINDOWS and link.is_file():
+        target = wrapper_target(link)
+        if target is None:
+            return NOT_A_LINK
+        return 'ok' if target == source.resolve().as_posix() else f'aponta para {target}'
     if link.is_symlink() and link.resolve() == source.resolve():
         return 'ok'
     if link.is_symlink():
@@ -153,7 +226,11 @@ def link_all(wanted: list[tuple[str, Path]], dry_run: bool, relink: bool = False
             if state != 'ausente':
                 link.unlink()
             link.parent.mkdir(parents=True, exist_ok=True)
-            link.symlink_to(source)
+            if WINDOWS:
+                link.write_text(wrapper_text(name, source), encoding='utf-8', newline='\n')
+                link.chmod(0o755)
+            else:
+                link.symlink_to(source)
 
 
 def override() -> str:
@@ -202,7 +279,7 @@ def main(argv: list[str] | None = None):
     warn_if_worktree()
     wanted: list[tuple[str, Path]] = []
     if a.all:
-        wanted += folder_commands(core_dir(), 'o bin/ do checkout do brza-workflow')
+        wanted += folder_commands(core_dir(), 'o bin/ do checkout do brza-workflow') + dispatcher()
     if a.client:
         wanted += folder_commands(client_dir(), 'o pacote do cliente do checkout do brza-workflow')
     else:

@@ -48,6 +48,18 @@ a seção datada é copiada, com os mesmos IDs, e o worklog ganha a linha "promo
    mensagem que a norma do `brza-studio` pede. **Commite só com confirmação de Anderson.** O commit vira evidência dos
    passos que fecha, gravada no plano logo depois dele.
 
+**Todo commit do plano reescreve o `Retomar` no lugar**, e não só o do fim da sessão: até 3 linhas, só estado — onde
+parou, o próximo passo, os executores abertos, o que aguarda Anderson. O que aconteceu vai ao worklog do dia; o `Retomar`
+que recebe o histórico vira diário, e a próxima sessão relê tudo para achar o estado. O checador barra o `Retomar`
+acima de 400 caracteres ou com mais de um carimbo de data ou hora em negrito.
+
+**A rodada da fase de execução vai ao worklog do dia**, na forma da rodada do molde e com o número seguinte de `R` do
+plano; o passo que ela decide cita o ID e o link do worklog. A Entrevista e o Desenho ficam como fecharam.
+
+**O `brza note commit` recusa o plano sem o worklog de hoje** depois de um dia com commits e sem a linha no
+`## Worklogs`, ou passados 10 commits no dia: feche a tarefa pela skill `close-task` e commite o worklog e a linha
+junto com o plano.
+
 ## Fim de sessão
 
 No `PLN`, gravados no mesmo commit:
@@ -55,7 +67,7 @@ No `PLN`, gravados no mesmo commit:
 - **O worklog da sessão, escrito antes da linha**, em `work/worklogs/`, pela norma da seção de `work/worklogs/` do
   `work/README.md`: a tarefa fecha num worklog na hora em que fecha.
 - **Uma linha no `## Worklogs`**: a data, o que avançou citando IDs, o que travou e o link desse worklog.
-- **O `Retomar` reescrito** com o próximo passo — no lugar, nunca empilhado: é a primeira linha abaixo do H1.
+- **O `Retomar` conferido**: o estado em que a sessão termina, reescrito no lugar como em todo commit do plano.
 - **O `phase` conferido**: `phase: blocked` quando um pré-requisito falta, com o motivo no `ready` — `status: open`, com
   `blocks` e `owner`.
 - **A issue aberta na sessão** entra em `## Pendências conhecidas`; a decisão, em `## Decisões`.

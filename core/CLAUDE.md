@@ -98,13 +98,18 @@ O `.claude/hooks/measure.py`, ligado no `settings.json`, grava uma linha JSON po
 - **Onde grava:** sempre no `.measurements/` daqui, também nas sessões do `{{code.name}}`. O comando acha o script pela
   `BRZA_WORKSPACE` antes da `CLAUDE_PROJECT_DIR`, que no `{{code.name}}` apontaria para lá.
 - **Sem bloquear:** o `|| true` impede que um script ausente barre a sessão.
-- **Python:** o da `BRZA_PYTHON`, ou `python3` sem ela.
+- **Python:** o comando roda o script pelo `.claude/hooks/python.sh`, que usa a `BRZA_PYTHON`; sem ela, o `python3`
+  que responde, e senão o `python` — no Windows, o `python3` do PATH costuma ser o atalho da Microsoft Store. Os
+  scripts que a norma manda rodar vão por `"${BRZA_PYTHON:-python3}"`, e por isso a `BRZA_PYTHON` se define onde o
+  `python3` não responde. Com o pacote `client`, o `brza doctor` acusa o Python dos hooks que não responde, a
+  `BRZA_PYTHON` que falta e o `.measurements/` que falta.
 - **Precisão:** a saída de tokens fica subcontada, porque o transcript guarda a contagem do início de cada mensagem.
   Entrada e cache valem, e são eles que pesam no custo.
-- **Resumo:** `python3 scripts/summarize_measurements.py`, `--by-workstream` para o aprendizado por workstream e dia,
-  `--facts` para o acerto da confiança dos fatos, e `--by-task` para as tarefas por workstream e dia — o corrido de cada
-  worklog (agente, {{workspace.owner}}, pausa), o custo e a máquina, as tarefas não medidas e os turnos sem tarefa. O
-  `--by-task --pending --session <id>` é o aviso do `close-task`: o que o próximo commit da sessão vai fechar.
+- **Resumo:** `"${BRZA_PYTHON:-python3}" scripts/summarize_measurements.py`, `--by-workstream` para o aprendizado
+  por workstream e dia, `--facts` para o acerto da confiança dos fatos, e `--by-task` para as tarefas por workstream e
+  dia — o corrido de cada worklog (agente, {{workspace.owner}}, pausa), o custo e a máquina, as tarefas não medidas e
+  os turnos sem tarefa. O `--by-task --pending --session <id>` é o aviso do `close-task`: o que o próximo commit da
+  sessão vai fechar.
 - **Testes:** no `brza-workflow`, em `tests/hooks/`.
 
 ## A auditoria da confiança dos fatos
@@ -130,8 +135,9 @@ está nos dois papéis. O `.claude/hooks/fact_audit.py`, segundo hook do `Subage
 - **Sem auditar a auditoria:** a sessão `-p` roda com `BRZA_FACT_AUDIT=1`; o `fact_audit.py` não a lê, e o `turn` dela
   sai com `fact_audit: true`, fora dos agregados do resumo.
 - **O desfecho da sessão:** o fato `inferido`, abaixo de 80 ou de custo (`C…`) não vai ao Haiku. A sessão o registra
-  quando a sonda ou a rodada responde, com `python3 scripts/fact_outcome.py <agente>:<F3> holds|fails "<porquê>" --ref
-  <PLN-NNN/R…>`; o `close-task` lista os pendentes.
+  quando a sonda ou a rodada responde, com
+  `"${BRZA_PYTHON:-python3}" scripts/fact_outcome.py <agente>:<F3> holds|fails "<porquê>" --ref <PLN-NNN/R…>`; o
+  `close-task` lista os pendentes.
 
 ## A trava de fechamento antes do `/compact`
 

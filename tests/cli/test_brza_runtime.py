@@ -2,7 +2,9 @@
 
     python3 -m unittest discover -s tests/cli
 """
+import errno
 import hashlib
+import io
 import json
 import os
 import socket
@@ -103,6 +105,163 @@ class RpcCallerChatTest(unittest.TestCase):
 
     def test_a_read_names_no_chat(self):
         self.assertNotIn('orchestrationCompatibilityEvidence', self.call('agentSession.history', 'claude_abc'))
+
+
+class RpcNamedPipeTest(unittest.TestCase):
+    """O Windows dá o runtime pelo `named-pipe` (e pelo `websocket`), sem o `unix`: o `rpc` usa o pipe, com o mesmo
+    enquadramento de uma linha JSON por pedido e uma por resposta, medido no Orca em 2026-12-03."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name)
+        env = patch.dict(os.environ, {'ORCA_USER_DATA_PATH': str(self.dir)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def runtime_with(self, *kinds):
+        (self.dir / 'orca-runtime.json').write_text(json.dumps({'authToken': 't', 'transports': [
+            {'kind': kind, 'endpoint': endpoint} for kind, endpoint in kinds]}), encoding='utf-8')
+
+    def test_without_unix_the_rpc_goes_through_the_named_pipe(self):
+        self.runtime_with(('named-pipe', r'\\.\pipe\orca-1-ab'), ('websocket', 'ws://127.0.0.1:6768'))
+        calls = []
+
+        def pipe(endpoint, payload, timeout):
+            calls.append((endpoint, json.loads(payload)))
+            return b'{"ok": true, "result": {"x": 1}}\n'
+
+        with patch.dict(runtime.EXCHANGES, {'named-pipe': pipe}):
+            self.assertEqual(runtime.rpc('settings.getAgentLaunch', {}), {'x': 1})
+        ((endpoint, request),) = calls
+        self.assertEqual(endpoint, r'\\.\pipe\orca-1-ab')
+        self.assertEqual((request['method'], request['authToken']), ('settings.getAgentLaunch', 't'))
+
+    def test_unix_wins_when_both_are_there(self):
+        self.runtime_with(('named-pipe', 'pipe'), ('unix', 'sock'))
+        used = []
+        fake = {kind: (lambda kind: lambda e, p, t: used.append(kind) or b'{"ok": true, "result": 1}\n')(kind)
+                for kind in ('unix', 'named-pipe')}
+        with patch.dict(runtime.EXCHANGES, fake):
+            runtime.rpc('x', {})
+        self.assertEqual(used, ['unix'])
+
+    def test_only_a_websocket_is_an_error_that_names_the_transports(self):
+        self.runtime_with(('websocket', 'ws://127.0.0.1:6768'))
+        with self.assertRaises(runtime.BrzaError) as caught:
+            runtime.rpc('x', {})
+        self.assertIn('nenhum transporte unix nem named-pipe: websocket', str(caught.exception))
+
+    def test_the_pipe_writes_the_request_and_reads_one_line(self):
+        class Pipe(io.BytesIO):
+            def __init__(self):
+                super().__init__(b'{"ok": true}\n{"depois": 1}\n')
+                self.sent = b''
+
+            def write(self, data):
+                self.sent += data
+                return len(data)
+
+        pipe = Pipe()
+        with patch.object(runtime, 'open', lambda path, mode, buffering: pipe, create=True):
+            self.assertEqual(runtime.exchange_pipe(r'\\.\pipe\x', b'{"id": 1}\n', 5), b'{"ok": true}\n{"depois": 1}\n')
+        self.assertEqual(pipe.sent, b'{"id": 1}\n')
+
+    def test_a_short_write_is_retried_until_the_payload_is_out(self):
+        payload = b'{"authToken":"segredo","method":"agentSession.send"}\n'
+
+        class Short:
+            def __init__(self):
+                self.sent = b''
+                self.buf = io.BytesIO(b'{"ok": true, "result": 1}\n')
+
+            def write(self, data):
+                chunk = bytes(data[:1])
+                self.sent += chunk
+                return 1
+
+            def read(self, size=-1):
+                return self.buf.read(size)
+
+            def close(self):
+                pass
+
+        pipe = Short()
+        with patch.object(runtime, 'open', lambda path, mode, buffering: pipe, create=True):
+            self.assertEqual(runtime.exchange_pipe(r'\\.\pipe\orca-7-rt', payload, 5), b'{"ok": true, "result": 1}\n')
+        self.assertEqual(pipe.sent, payload)
+
+    def test_a_file_path_is_refused_and_the_file_keeps_its_bytes(self):
+        sink = self.dir / 'sink'
+        original = b'CONTEUDO-ORIGINAL'
+        sink.write_bytes(original)
+        with self.assertRaises(OSError) as caught:
+            runtime.exchange_pipe(str(sink), b'{"authToken":"segredo"}\n', 1)
+        self.assertEqual(caught.exception.errno, errno.EINVAL)
+        self.assertEqual(sink.read_bytes(), original)
+        with self.assertRaises(OSError) as caught:
+            runtime.exchange_pipe(r'\\.\pipe\orca-99-rt', b'{}\n', 1)
+        self.assertNotEqual(caught.exception.errno, errno.EINVAL)
+
+    def test_a_timeout_closes_the_pipe(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        closed = []
+
+        class Held:
+            def write(self, data):
+                return len(bytes(data))
+
+            def read(self, size=-1):
+                release.wait(5)
+                return b''
+
+            def close(self):
+                closed.append(True)
+                release.set()
+
+        with patch.object(runtime, 'open', lambda path, mode, buffering: Held(), create=True):
+            with self.assertRaises(TimeoutError):
+                runtime.exchange_pipe(r'\\.\pipe\orca-7-rt', b'{}\n', 0.2)
+        self.assertTrue(closed)
+
+    def test_a_silent_pipe_times_out(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        class Silent(io.BytesIO):
+            def read(self, size=-1):
+                release.wait(5)
+                return b''
+
+        with patch.object(runtime, 'open', lambda path, mode, buffering: Silent(), create=True):
+            with self.assertRaises(TimeoutError):
+                runtime.exchange_pipe(r'\\.\pipe\x', b'{}\n', 0.2)
+
+
+class LockExclusiveTest(unittest.TestCase):
+    """A trava de abertura do `brza sessions`: o `flock` no POSIX, o `msvcrt.locking` no Windows, onde não há `fcntl`."""
+
+    def test_the_second_holder_waits_until_the_first_closes(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / '.open.lock'
+        order = []
+        first = path.open('a')
+        runtime.lock_exclusive(first)
+
+        def second():
+            with path.open('a') as f:
+                runtime.lock_exclusive(f)
+                order.append('o segundo trava')
+
+        waiting = threading.Thread(target=second, daemon=True)
+        waiting.start()
+        waiting.join(0.5)
+        order.append('o primeiro solta')
+        first.close()
+        waiting.join(30)
+        self.assertEqual(order, ['o primeiro solta', 'o segundo trava'])
 
 
 AGENT_REVIEWER = """---
@@ -235,7 +394,7 @@ class DiscoverTest(unittest.TestCase):
         self.home = self.base / 'home'
         legacy = self.home / 'Projects' / 'brza-workspace'  # onde o legado do X10 cairia
         legacy.mkdir(parents=True)
-        env = {'HOME': str(self.home), 'BRZA_REGISTRY': str(self.base / 'nenhum.toml')}
+        env = {'HOME': str(self.home), 'USERPROFILE': str(self.home), 'BRZA_REGISTRY': str(self.base / 'nenhum.toml')}
         p = patch.dict(os.environ, env)
         p.start()
         self.addCleanup(p.stop)
