@@ -36,6 +36,7 @@ WHY = {
                 "e result",
     "memoria-lancamento": "o lançamento no papel code liga a memória do workstream; sem workstream, ela volta à "
                           "padrão só quando não sobra ponteiro",
+    "reviewer-tools": "o frontmatter do reviewer lista disallowedTools com Write e Edit",
 }
 
 DIFFERENCES = [
@@ -377,6 +378,11 @@ DIFFERENCES.append(Difference(
 ))
 
 # PLN-012/P5.6: o aviso também alcança outras sessões quando o turno atual ainda não terminou.
+DIFFERENCES.append(Difference(
+    ".claude/agents/reviewer.md", "reviewer-tools",
+    "tools: Read, Grep, Glob, Bash\nmodel: opus\nmemory: project\n",
+    "tools: Read, Grep, Glob, Bash\ndisallowedTools: Write, Edit\nmodel: opus\nmemory: project\n",
+))
 DIFFERENCES.append(Difference(
     "CLAUDE.md", "memoria-lancamento",
     "de lá, por symlink, ao do workstream. A sessão sem esse arquivo, como a da `master`, usa a memória compartilhada do\n"

@@ -509,6 +509,12 @@ class MemoryLaunchTest(unittest.TestCase):
         self.assertIn('runtime ausente', text)
         self.assertIn('--settings', text)
 
+    def test_the_reviewer_frontmatter_lists_write_and_edit_in_disallowed_tools(self):
+        agents = json.loads(runtime.agents_json(ROOT / 'core'))
+        self.assertEqual(agents['reviewer']['disallowedTools'], ['Write', 'Edit'])
+        self.assertEqual(agents['reviewer']['memory'], 'project')
+        self.assertNotIn('disallowedTools', agents['collector'])
+
 
 if __name__ == '__main__':
     unittest.main()
