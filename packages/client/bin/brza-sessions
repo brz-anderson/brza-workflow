@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Coordena chats de agentes pelo nome no BrzA Studio.
 
-A abertura usa worker-start no worktree explícito, com o ciclo de vida do app: status de mailbox por rodada,
+A abertura usa worker-start no worktree explícito. No agente claude, com o checkout no papel code, a memória do
+workstream do plano da branch é ligada antes do worker-start. Sem workstream resolvível, a memória fica no .claude
+do projeto, um aviso em stderr diz o caminho, e a abertura segue. O ciclo de vida do app: status de mailbox por rodada,
 worker_done só no encerramento e fechamento automático cerca de dois minutos depois, com Manter aberto na UI.
 O chamador precisa de ORCA_AGENT_SESSION_ID ou ORCA_TERMINAL_HANDLE próprios. Nome, Dispatch, Run, modelo,
 esforço, envios e latência ficam no .sessions/sessions.jsonl do workspace, fora do git.
@@ -52,7 +54,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'bin'))  # o brza_runtime mora no bin/ do brza-workflow
 from brza_runtime import (WORKSPACE, BrzaError, NoWorkspace, brza, brza_root, canonicalize, git,  # noqa: E402,F401
-                          lock_exclusive, require_workspace, rpc, send_to_chat, user_data, mutation, new_operation)
+                          lock_exclusive, require_workspace, rpc, send_to_chat, user_data, mutation, new_operation,
+                          ensure_code_memory)
 from agent_runtime import MissingCapability, require_capability, select_runtime  # noqa: E402
 from cloud_runtime import CloudRuntime, open_argv  # noqa: E402
 
@@ -1029,6 +1032,8 @@ def launch_worker(name,agent,checkout,prompt,model=None,effort=None):
         if recovery.exists():
             raise BrzaError(f'abertura anterior de {name} sem conclusão; confira {recovery} antes de repetir')
         recovery.write_text(json.dumps({'name':name,'operation':operation,'coordinator':identity,'checkout':str(checkout)},ensure_ascii=False), encoding='utf-8')
+        if agent == 'claude':
+            ensure_code_memory(checkout)
         args=['orchestration','worker-start','--agent',agent,'--worktree',f'path:{checkout}','--spec',spec,'--from',identity]
         if model:args+=['--model',model]
         if effort:args+=['--effort',effort]
