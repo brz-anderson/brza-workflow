@@ -437,6 +437,8 @@ class MemoryLaunchTest(unittest.TestCase):
         self.reset_checkout()
         _, err = self.command()
         self.assertIn('memória padrão em uso', err)
+        self.assertIn('sem workstream resolvível', err)
+        self.assertNotIn('destino da memória foi recusado', err)
         self.assertNotIn('permanece', err)
         outside = self.base / 'usuario'
         (outside / 'reviewer').mkdir(parents=True)
@@ -475,6 +477,58 @@ class MemoryLaunchTest(unittest.TestCase):
         self.assertEqual(os.path.realpath(self.checkout_link()), before_link)
         self.assertEqual(self.settings_path().read_bytes(), before_settings)
         self.assertEqual((self.memory_path() / 'antiga.md').read_text(), 'antiga\n')
+
+    def _other_workstream(self) -> Path:
+        stream_b = self.ws / '.worktrees' / 'outra'
+        git('worktree', 'add', '-q', '-b', 'workstream/outra', str(stream_b), cwd=self.ws)
+        plan = stream_b / 'plans' / 'PLN-002-y' / 'PLN-002-plan.md'
+        plan.parent.mkdir(parents=True)
+        plan.write_text('# dois\n')
+        git('add', '.', cwd=stream_b)
+        git('commit', '-qm', 'plano 2', cwd=stream_b)
+        return stream_b
+
+    def test_a_refused_agent_memory_keeps_both_pointers_on_the_previous_workstream(self):
+        self.command()
+        before_link = os.path.realpath(self.checkout_link())
+        before_auto = json.loads(self.settings_path().read_text())['autoMemoryDirectory']
+        stream_b = self._other_workstream()
+        (stream_b / 'memory').mkdir()
+        (stream_b / 'memory' / 'de-b.md').write_text('de B\n')
+        agent_b = stream_b / '.claude' / 'agent-memory'
+        agent_b.parent.mkdir(parents=True, exist_ok=True)
+        agent_b.symlink_to(self.agent_target(), target_is_directory=True)
+        git('checkout', '-q', '-B', 'feat/pln-002-la', cwd=self.code)
+        _, err = self.command()
+        self.assertIn('permanece', err)
+        self.assertIn('destino da memória foi recusado', err)
+        self.assertIn('fora do memory', err)
+        self.assertNotIn('sem workstream resolvível', err)
+        self.assertNotIn('padrão', err)
+        settings = json.loads(self.settings_path().read_text())
+        self.assertEqual(settings['autoMemoryDirectory'], before_auto)
+        self.assertEqual(settings['autoMemoryDirectory'], str(self.memory_path()))
+        self.assertNotEqual(settings['autoMemoryDirectory'], str(stream_b / 'memory'))
+        self.assertEqual(os.path.realpath(self.checkout_link()), before_link)
+        self.assertEqual((self.memory_path() / 'antiga.md').read_text(), 'antiga\n')
+        self.assertEqual((stream_b / 'memory' / 'de-b.md').read_text(), 'de B\n')
+
+    def test_a_remaining_agent_link_without_auto_memory_is_not_the_default(self):
+        self.command()
+        before_link = os.path.realpath(self.checkout_link())
+        settings = json.loads(self.settings_path().read_text())
+        settings.pop('autoMemoryDirectory')
+        self.settings_path().write_text(json.dumps(settings, indent=2, ensure_ascii=False) + '\n')
+        stream_b = self._other_workstream()
+        outside = self.base / 'mem-fora'
+        outside.mkdir()
+        (stream_b / 'memory').symlink_to(outside, target_is_directory=True)
+        git('checkout', '-q', '-B', 'feat/pln-002-la', cwd=self.code)
+        _, err = self.command()
+        self.assertIn('permanece', err)
+        self.assertNotIn('padrão', err)
+        self.assertEqual(os.path.realpath(self.checkout_link()), before_link)
+        self.assertNotIn('autoMemoryDirectory', json.loads(self.settings_path().read_text()))
 
     def test_a_memory_symlink_into_another_workstream_is_refused(self):
         stream_b = self.ws / '.worktrees' / 'outra'
